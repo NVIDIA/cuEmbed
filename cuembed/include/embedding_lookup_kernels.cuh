@@ -35,7 +35,8 @@ template <class IndexLoaderT,
           class AddresserT,
           class CombinerT,
           bool IsWeighted,
-          int UnrollFactor>
+          int UnrollFactor,
+          typename... AddresserExtraT>
 __device__ __forceinline__ void EmbeddingLookupImpl(
     const typename AddresserT::InputType* __restrict__ params,
     const int embed_width,
@@ -44,7 +45,8 @@ __device__ __forceinline__ void EmbeddingLookupImpl(
     const typename IndexLoaderT::OffsetType* __restrict__ offsets,
     const int num_hots,
     const typename IndexLoaderT::WeightType* __restrict__ weights,
-    typename AddresserT::OutputType* __restrict__ ret) {
+    typename AddresserT::OutputType* __restrict__ ret,
+    AddresserExtraT... addresser_extra) {
   const int sample_id = blockIdx.x * blockDim.y + threadIdx.y;
   IndexLoaderT index_loader(
       batch_size, sample_id, indices, weights, offsets, num_hots);
@@ -54,7 +56,8 @@ __device__ __forceinline__ void EmbeddingLookupImpl(
   }
   CombinerT combiner;
 
-  AddresserT addresser(params, ret, sample_id, num_hots, embed_width);
+  AddresserT addresser(
+      params, ret, sample_id, num_hots, embed_width, addresser_extra...);
 
   int64_t embed_row_offset = threadIdx.x;
   int64_t output_row_offset = threadIdx.x;
@@ -167,6 +170,72 @@ __global__ void LAUNCH_BOUNDS_1024_1 EmbeddingLookUpKernel(
       num_hots,
       nullptr,
       ret);
+}
+
+/*!
+ * \brief Multi-table variants of the kernels above: same body, the addresser
+ * also gets the cumulative table row offsets, the per-table batch size and the
+ * number of tables (see MultiTableAddresser). batch_size is the total number of
+ * (table, sample) pairs, num_tables * table_batch_size.
+ */
+template <class IndexLoaderT,
+          class AddresserT,
+          class CombinerT,
+          int UnrollFactor>
+__global__ void LAUNCH_BOUNDS_1024_1 EmbeddingLookUpMultiTableKernel(
+    const typename AddresserT::InputType* __restrict__ params,
+    const int embed_width,
+    const int batch_size,
+    const typename IndexLoaderT::IndexType* __restrict__ indices,
+    const typename IndexLoaderT::OffsetType* __restrict__ offsets,
+    const int num_hots,
+    const typename IndexLoaderT::WeightType* __restrict__ weights,
+    typename AddresserT::OutputType* __restrict__ ret,
+    const int64_t* __restrict__ table_row_offsets,
+    const int table_batch_size,
+    const int num_tables) {
+  EmbeddingLookupImpl<IndexLoaderT, AddresserT, CombinerT, true, UnrollFactor>(
+      params,
+      embed_width,
+      batch_size,
+      indices,
+      offsets,
+      num_hots,
+      weights,
+      ret,
+      table_row_offsets,
+      table_batch_size,
+      num_tables);
+}
+
+template <class IndexLoaderT,
+          class AddresserT,
+          class CombinerT,
+          int UnrollFactor>
+__global__ void LAUNCH_BOUNDS_1024_1 EmbeddingLookUpMultiTableKernel(
+    const typename AddresserT::InputType* __restrict__ params,
+    const int embed_width,
+    const int batch_size,
+    const typename IndexLoaderT::IndexType* __restrict__ indices,
+    const typename IndexLoaderT::OffsetType* __restrict__ offsets,
+    const int num_hots,
+    std::nullptr_t,
+    typename AddresserT::OutputType* __restrict__ ret,
+    const int64_t* __restrict__ table_row_offsets,
+    const int table_batch_size,
+    const int num_tables) {
+  EmbeddingLookupImpl<IndexLoaderT, AddresserT, CombinerT, false, UnrollFactor>(
+      params,
+      embed_width,
+      batch_size,
+      indices,
+      offsets,
+      num_hots,
+      nullptr,
+      ret,
+      table_row_offsets,
+      table_batch_size,
+      num_tables);
 }
 
 /*!

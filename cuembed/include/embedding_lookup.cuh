@@ -23,7 +23,9 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <tuple>
+#include <type_traits>
 
 #include "cuembed/include/embedding_lookup_kernels.cuh"
 #include "cuembed/include/embedding_lookup_types.cuh"
@@ -271,8 +273,13 @@ void EmbeddingForward(const InputT* params,
   auto [element_per_load, threads_per_sample, samples_per_cta] =
       GetKernelLaunchParams<ElemT, IndexT>(
           embed_width, num_hots, weights != nullptr);
+  const int64_t num_ctas =
+      (static_cast<int64_t>(batch_size) + samples_per_cta - 1) /
+      samples_per_cta;
+  // The kernel computes sample ids in int, padding threads included.
+  CUEMBED_ASSERT(num_ctas * samples_per_cta <= std::numeric_limits<int>::max());
   dim3 launch_block(embed_width / element_per_load, samples_per_cta, 1);
-  dim3 launch_grid((batch_size + samples_per_cta - 1) / samples_per_cta, 1, 1);
+  dim3 launch_grid(static_cast<unsigned int>(num_ctas), 1, 1);
   size_t smem_size = samples_per_cta * num_hots * sizeof(IndexT);
   if (weights != nullptr) {
     smem_size += samples_per_cta * num_hots * sizeof(ElemT);
@@ -305,6 +312,173 @@ void EmbeddingForward(const InputT* params,
   } else {
     CUEMBED_ASSERT(0);
   }
+}
+
+namespace detail {
+
+template <typename InputT,
+          typename OutputT,
+          typename IndexT,
+          typename OffsetT,
+          bool fp16_math,
+          CombineMode mode,
+          int element_per_load>
+void ForwardMultiTable(const InputT* params,
+                       const int embed_width,
+                       const IndexT* indices,
+                       const OffsetT* offsets,
+                       const GetElemT<InputT>* weights,
+                       const int batch_size,
+                       const int num_tables,
+                       const int64_t* table_row_offsets,
+                       const int num_hots,
+                       OutputT* ret,
+                       const dim3 grid,
+                       const dim3 block,
+                       const size_t smem,
+                       const cudaStream_t stream) {
+  using ElemT = GetElemT<InputT>;
+  using InputVecT =
+      typename VecTypeHelper<InputT, element_per_load, fp16_math>::LoadType;
+  using ReduceVecT =
+      typename VecTypeHelper<InputT, element_per_load, fp16_math>::ReduceType;
+  using OutputVecT =
+      typename VecTypeHelper<OutputT, element_per_load, fp16_math>::LoadType;
+  using AddresserT =
+      MultiTableAddresser<InputT, OutputT, IndexT, InputVecT, OutputVecT, mode>;
+  using CombinerT = Combiner<InputVecT, ReduceVecT, OutputVecT, mode>;
+  const int num_table_samples = batch_size * num_tables;
+  const bool csr = offsets != nullptr;
+  const bool weighted = weights != nullptr;
+  // Fixed hotness unrolls by 8 from a hotness of 8, else 4 (as in
+  // EmbeddingForward). CSR always uses 4 (num_hots == 0 there).
+  const bool deep = !csr && num_hots >= 8;
+#define CUEMBED_MT_LAUNCH(LOADER_OFFSET_T, UNROLL, OFFSETS, WEIGHTS)           \
+  EmbeddingLookUpMultiTableKernel<IndexLoader<IndexT, ElemT, LOADER_OFFSET_T>, \
+                                  AddresserT,                                  \
+                                  CombinerT,                                   \
+                                  UNROLL>                                      \
+      <<<grid, block, smem, stream>>>(params,                                  \
+                                      embed_width,                             \
+                                      num_table_samples,                       \
+                                      indices,                                 \
+                                      OFFSETS,                                 \
+                                      num_hots,                                \
+                                      WEIGHTS,                                 \
+                                      ret,                                     \
+                                      table_row_offsets,                       \
+                                      batch_size,                              \
+                                      num_tables)
+  if (csr && weighted) {
+    CUEMBED_MT_LAUNCH(OffsetT, 4, offsets, weights);
+  } else if (csr) {
+    CUEMBED_MT_LAUNCH(OffsetT, 4, offsets, nullptr);
+  } else if (weighted) {
+    deep
+        ? CUEMBED_MT_LAUNCH(void, 8, static_cast<const void*>(nullptr), weights)
+        : CUEMBED_MT_LAUNCH(
+              void, 4, static_cast<const void*>(nullptr), weights);
+  } else {
+    deep
+        ? CUEMBED_MT_LAUNCH(void, 8, static_cast<const void*>(nullptr), nullptr)
+        : CUEMBED_MT_LAUNCH(
+              void, 4, static_cast<const void*>(nullptr), nullptr);
+  }
+#undef CUEMBED_MT_LAUNCH
+}
+
+}  // namespace detail
+
+/**
+ * @brief Embedding forward for several tables in one launch. Same as
+ * EmbeddingForward (CSR or fixed hotness, optional weights, kSum or kMean) with
+ * these differences: The input is num_tables x batch_size (table, sample) pairs
+ * in table-major order (table_sample_id = table * batch_size + sample) with
+ * table-local indices. offsets has num_tables * batch_size + 1 entries (CSR);
+ * fixed hotness has num_hots indices per (table, sample). params is the tables
+ * concatenated; table_row_offsets (device array, num_tables + 1 entries) holds
+ * the cumulative row counts, so table t starts at row table_row_offsets[t].
+ * Tables may differ in row count; all share embed_width. ret is [batch_size,
+ * num_tables * embed_width]: sample s, table t is row s * num_tables + t.
+ *
+ * Supported element types: float and __half (also through GetElemT wrappers).
+ * An empty batch or zero tables returns without launching. batch_size *
+ * num_tables must fit in int.
+ */
+template <typename InputT,
+          typename OutputT,
+          typename IndexT,
+          typename OffsetT,
+          bool fp16_math = false>
+void EmbeddingForwardMultiTable(const InputT* params,
+                                const int embed_width,
+                                const IndexT* indices,
+                                const OffsetT* offsets,
+                                const GetElemT<InputT>* weights,
+                                const int batch_size,
+                                const int num_tables,
+                                const int64_t* table_row_offsets,
+                                const int num_hots,
+                                const CombineMode mode,
+                                OutputT* ret,
+                                const cudaStream_t stream = 0) {
+  using ElemT = GetElemT<InputT>;
+  static_assert(std::is_same_v<ElemT, float> || std::is_same_v<ElemT, __half>,
+                "EmbeddingForwardMultiTable supports float and __half only");
+  CUEMBED_ASSERT(mode == CombineMode::kSum || mode == CombineMode::kMean);
+  CUEMBED_ASSERT((offsets != nullptr && num_hots == 0) ||
+                 (offsets == nullptr && num_hots > 0));
+  CUEMBED_ASSERT(batch_size >= 0 && num_tables >= 0);
+  if (batch_size == 0 || num_tables == 0) return;  // nothing to launch
+  auto [element_per_load, threads_per_sample, samples_per_cta] =
+      GetKernelLaunchParams<ElemT, IndexT>(
+          embed_width, num_hots, weights != nullptr);
+  const int64_t num_table_samples =
+      static_cast<int64_t>(batch_size) * num_tables;
+  const int64_t num_ctas =
+      (num_table_samples + samples_per_cta - 1) / samples_per_cta;
+  // The kernel computes sample ids in int, padding threads included.
+  CUEMBED_ASSERT(num_ctas * samples_per_cta <= std::numeric_limits<int>::max());
+  dim3 launch_block(embed_width / element_per_load, samples_per_cta, 1);
+  dim3 launch_grid(static_cast<unsigned int>(num_ctas), 1, 1);
+  size_t smem_size = samples_per_cta * num_hots * sizeof(IndexT);
+  if (weights != nullptr) {
+    smem_size += samples_per_cta * num_hots * sizeof(ElemT);
+  }
+#define CUEMBED_MT_DISPATCH(MODE, EPL)                \
+  if (mode == MODE && element_per_load == EPL) {      \
+    detail::ForwardMultiTable<InputT,                 \
+                              OutputT,                \
+                              IndexT,                 \
+                              OffsetT,                \
+                              fp16_math,              \
+                              MODE,                   \
+                              EPL>(params,            \
+                                   embed_width,       \
+                                   indices,           \
+                                   offsets,           \
+                                   weights,           \
+                                   batch_size,        \
+                                   num_tables,        \
+                                   table_row_offsets, \
+                                   num_hots,          \
+                                   ret,               \
+                                   launch_grid,       \
+                                   launch_block,      \
+                                   smem_size,         \
+                                   stream);           \
+    return;                                           \
+  }
+  CUEMBED_MT_DISPATCH(CombineMode::kSum, 8)
+  CUEMBED_MT_DISPATCH(CombineMode::kSum, 4)
+  CUEMBED_MT_DISPATCH(CombineMode::kSum, 2)
+  CUEMBED_MT_DISPATCH(CombineMode::kSum, 1)
+  CUEMBED_MT_DISPATCH(CombineMode::kMean, 8)
+  CUEMBED_MT_DISPATCH(CombineMode::kMean, 4)
+  CUEMBED_MT_DISPATCH(CombineMode::kMean, 2)
+  CUEMBED_MT_DISPATCH(CombineMode::kMean, 1)
+#undef CUEMBED_MT_DISPATCH
+  CUEMBED_ASSERT(0);
 }
 
 #define MAX_NZ_PER_BLOCK 128

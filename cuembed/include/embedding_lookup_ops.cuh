@@ -27,6 +27,8 @@
 // clang-format on
 
 #include <algorithm>
+#include <climits>
+#include <cstdlib>
 
 #include "cuembed/include/embedding_lookup_types.cuh"
 
@@ -143,6 +145,53 @@ class Addresser {
   OutputT* output_;
   /// Embedding row width.
   int embed_width_;
+};
+
+/*!
+ * \brief Addresser for multi-table input: num_tables x batch_size
+ * (table, sample) pairs in table-major order (table_sample_id = table *
+ * batch_size + sample), one concatenated weight tensor, table t starting at row
+ * table_row_offsets[t]. The table's start is folded into the input pointer, so
+ * GetEmbeddingAddress takes the table-local index. The output row
+ * (output_slot) is sample * num_tables + table, i.e. the
+ * [batch_size, num_tables * D] layout. The kernel's `sample_id` is the
+ * table_sample_id.
+ */
+template <typename InputT,
+          typename OutputT,
+          typename IndexT,
+          typename InputVecT,
+          typename OutputVecT,
+          CombineMode mode>
+class MultiTableAddresser
+    : public Addresser<InputT, OutputT, IndexT, InputVecT, OutputVecT, mode> {
+  using Base = Addresser<InputT, OutputT, IndexT, InputVecT, OutputVecT, mode>;
+
+ public:
+  __device__ __host__ MultiTableAddresser(const InputT* input,
+                                          OutputT* output,
+                                          const int64_t table_sample_id,
+                                          const int num_hots,
+                                          const int embed_width,
+                                          const int64_t* table_row_offsets,
+                                          const int batch_size,
+                                          const int num_tables)
+      : Base(input +
+                 table_row_offsets[table_sample_id / batch_size] * embed_width,
+             output,
+             OutputSlot(table_sample_id, batch_size, num_tables),
+             num_hots,
+             embed_width) {}
+
+ private:
+  // Row of the [batch_size, num_tables * D] output for table_sample_id.
+  __device__ __host__ static int64_t OutputSlot(const int64_t table_sample_id,
+                                                const int batch_size,
+                                                const int num_tables) {
+    const int64_t table = table_sample_id / batch_size;
+    const int64_t sample = table_sample_id % batch_size;
+    return sample * num_tables + table;
+  }
 };
 
 /*!
@@ -362,9 +411,19 @@ class IndexLoader {
                                   const WeightT* weights,
                                   const OffsetT* offsets,
                                   const int num_hots) {
-    int sample_index_start = offsets[min(batch_size, sample_id)];
-    int sample_index_stop = offsets[min(batch_size, sample_id + 1)];
-    sample_hotness_ = sample_index_stop - sample_index_start;
+    // Keep the offsets in OffsetT: a bag can start beyond 2^31 entries.
+    const OffsetT sample_index_start = offsets[min(batch_size, sample_id)];
+    const OffsetT sample_index_stop = offsets[min(batch_size, sample_id + 1)];
+    // A bag longer than INT_MAX lookups is not supported: its length and the
+    // loop over it are int.
+    if (sample_index_stop - sample_index_start > INT_MAX) {
+#ifdef __CUDA_ARCH__
+      __trap();
+#else
+      std::abort();
+#endif
+    }
+    sample_hotness_ = static_cast<int>(sample_index_stop - sample_index_start);
     index_for_sample_ = const_cast<IndexT*>(indices) + sample_index_start;
     if (weights != nullptr) {
       weight_for_sample_ = const_cast<WeightT*>(weights) + sample_index_start;
@@ -399,7 +458,7 @@ class IndexLoader {
   /// Pointer to the weight for each lookup index.
   WeightT* weight_for_sample_ = nullptr;
   /// Hotness for this sample.
-  IndexT sample_hotness_;
+  int sample_hotness_;
 };
 
 /*!
@@ -424,9 +483,12 @@ class IndexLoader<IndexT, WeightT, void> {
                                   const int num_hots)
       : hotness_(num_hots) {
 #ifndef FOR_HOST_TEST  // Shared memory related code cannot be tested on host.
-    int cta_index_start = blockIdx.x * blockDim.y * num_hots;
-    int cta_index_stop =
-        min(batch_size * num_hots, (blockIdx.x + 1) * blockDim.y * num_hots);
+    // Flattened index positions can exceed 2^31.
+    const int64_t cta_index_start =
+        static_cast<int64_t>(blockIdx.x) * blockDim.y * num_hots;
+    const int64_t cta_index_stop =
+        min(static_cast<int64_t>(batch_size) * num_hots,
+            (static_cast<int64_t>(blockIdx.x) + 1) * blockDim.y * num_hots);
     LoadIndexToShmemAndSync(cta_index_start, cta_index_stop, indices, weights);
 #endif
   }
@@ -451,8 +513,8 @@ class IndexLoader<IndexT, WeightT, void> {
   /*!
    * \brief Loads lookup indices into shared memory.
    */
-  __device__ void LoadIndexToShmemAndSync(const IndexT index_start,
-                                          const IndexT index_stop,
+  __device__ void LoadIndexToShmemAndSync(const int64_t index_start,
+                                          const int64_t index_stop,
                                           const IndexT* indices_,
                                           const WeightT* weights_) {
     extern __shared__ int32_t shmem_indices_raw[];
@@ -461,7 +523,7 @@ class IndexLoader<IndexT, WeightT, void> {
     const int tid_in_cta = threadIdx.x + threadIdx.y * blockDim.x;
     const int cta_size = blockDim.x * blockDim.y;
 
-    for (int i = index_start + tid_in_cta; i < index_stop; i += cta_size) {
+    for (int64_t i = index_start + tid_in_cta; i < index_stop; i += cta_size) {
       __pipeline_memcpy_async(
           &loaded_indices_[i - index_start], &indices_[i], sizeof(IndexT));
     }
@@ -469,7 +531,8 @@ class IndexLoader<IndexT, WeightT, void> {
       loaded_weights_ = reinterpret_cast<WeightT*>(loaded_indices_ +
                                                    index_stop - index_start);
       if constexpr (std::is_same_v<WeightT, float>) {
-        for (int i = index_start + tid_in_cta; i < index_stop; i += cta_size) {
+        for (int64_t i = index_start + tid_in_cta; i < index_stop;
+             i += cta_size) {
           __pipeline_memcpy_async(
               &loaded_weights_[i - index_start], &weights_[i], sizeof(WeightT));
         }
@@ -477,7 +540,8 @@ class IndexLoader<IndexT, WeightT, void> {
         // pipeline memcpy async does not support copy of single half. Also
         // faces address misalignment issue when copying multiple halves.
         // Falling back to regular lds instead.
-        for (int i = index_start + tid_in_cta; i < index_stop; i += cta_size) {
+        for (int64_t i = index_start + tid_in_cta; i < index_stop;
+             i += cta_size) {
           loaded_weights_[i - index_start] = weights_[i];
         }
       }

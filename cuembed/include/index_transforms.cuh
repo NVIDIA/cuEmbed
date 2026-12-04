@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <iostream>
+#include <limits>
 
 #include "cuembed/include/embedding_lookup.cuh"
 #include "cuembed/include/index_transforms_kernels.cuh"
@@ -68,9 +69,63 @@ void ExtractRowIdsFromCSR(const OffsetT* offsets,
                           const int batch_size,
                           IndexT* row_ids,
                           const cudaStream_t stream = 0) {
+  if (batch_size <= 0) return;  // nothing to launch
   const int nthreads = DEFAULT_THREADS_PER_CTA;
+  // One warp per sample.
+  const int samples_per_cta = nthreads / 32;
+  const int64_t num_ctas =
+      (static_cast<int64_t>(batch_size) + samples_per_cta - 1) /
+      samples_per_cta;
+  // The kernel computes sample ids in int, padding warps included.
+  CUEMBED_ASSERT(num_ctas * samples_per_cta <= std::numeric_limits<int>::max());
   ExtractRowIdsFromCSRKernel<OffsetT, IndexT>
-      <<<batch_size, nthreads, 0, stream>>>(offsets, row_ids);
+      <<<static_cast<unsigned int>(num_ctas), nthreads, 0, stream>>>(
+          offsets, row_ids, batch_size);
+}
+
+/*!
+ * \brief Multi-table CSR input to the flat COO arrays the backward transpose
+ * needs.
+ *
+ *  The input is num_tables x batch_size (table, sample) pairs in table-major
+ *  order (table_sample_id = table * batch_size + sample) with table-local ids.
+ * Tables may have different row counts but share one embedding width.
+ * table_row_offsets (device array, num_tables + 1 entries) is the cumulative
+ * row count: table t starts at row table_row_offsets[t] of the concatenated
+ * weights.
+ *
+ *  Produces flat_ids (local id + table_row_offsets[table], a row of the
+ *  concatenated weights) and grad_rows (the row sample * num_tables + table of
+ *  the [batch_size, num_tables * D] output gradient). Pass them to
+ *  TransposeUnweighted as cols and rows. Local ids must be below their table's
+ *  row count, and table_row_offsets[num_tables] must fit KeyT.
+ */
+template <typename IdT, typename OffsetT, typename KeyT>
+void ExtractMultiTableRowIds(const IdT* local_ids,
+                             const OffsetT* offsets,
+                             const int batch_size,
+                             const int num_tables,
+                             const int64_t* table_row_offsets,
+                             KeyT* flat_ids,
+                             KeyT* grad_rows,
+                             const cudaStream_t stream = 0) {
+  if (batch_size <= 0 || num_tables <= 0) return;  // nothing to launch
+  const int64_t num_table_samples =
+      static_cast<int64_t>(num_tables) * batch_size;
+  CUEMBED_ASSERT(num_table_samples <= std::numeric_limits<int>::max());
+  const int nthreads = DEFAULT_THREADS_PER_CTA;
+  const int samples_per_cta = nthreads / 32;
+  const int64_t num_ctas =
+      (num_table_samples + samples_per_cta - 1) / samples_per_cta;
+  ExtractMultiTableRowIdsKernel<IdT, OffsetT, KeyT>
+      <<<static_cast<unsigned int>(num_ctas), nthreads, 0, stream>>>(
+          local_ids,
+          offsets,
+          batch_size,
+          num_tables,
+          table_row_offsets,
+          flat_ids,
+          grad_rows);
 }
 
 /*!
@@ -92,6 +147,14 @@ void ExtractRowIdsForConcat(const int nnz,
           nnz, 1, row_ids);
 }
 
+/*!
+ * \brief Sort (row, col) pairs by col; the transpose of a CSR index list.
+ *
+ *  \param end_bit  Only bits [0, end_bit) of the sort key are compared. Pass
+ *  ceil(log2(num_rows)) when every key is below num_rows: radix sort does one
+ *  pass per 8 key bits, so a 28-bit key needs half the passes of a 64-bit one.
+ *  The default sorts the full width of IndexT.
+ */
 template <typename IndexT>
 void TransposeUnweighted(const IndexT* rows,
                          const IndexT* cols,
@@ -100,11 +163,11 @@ void TransposeUnweighted(const IndexT* rows,
                          IndexT* transpose_cols,
                          char* work,
                          size_t* lwork,
-                         const cudaStream_t stream = 0) {
+                         const cudaStream_t stream = 0,
+                         const int end_bit = sizeof(IndexT) * 8) {
   void* nullwork = nullptr;
   size_t sort_bytes = 0;
   const int begin_bit = 0;
-  const int end_bit = sizeof(IndexT) * 8;
   cub::DeviceRadixSort::SortPairs(nullwork,
                                   sort_bytes,
                                   cols,
@@ -146,7 +209,8 @@ void TransposeWeighted(const IndexT* rows,
                        WeightT* transpose_weights,
                        char* work,
                        size_t* lwork,
-                       const cudaStream_t stream = 0) {
+                       const cudaStream_t stream = 0,
+                       const int end_bit = sizeof(IndexT) * 8) {
   size_t buffer_bytes = 2 * nnz * sizeof(WeightTuple<IndexT, WeightT>);
 
   WeightTuple<IndexT, WeightT>* vals_in =
@@ -156,7 +220,6 @@ void TransposeWeighted(const IndexT* rows,
   void* nullwork = nullptr;
   size_t sort_bytes = 0;
   const int begin_bit = 0;
-  const int end_bit = sizeof(IndexT) * 8;
   cub::DeviceRadixSort::SortPairs(nullwork,
                                   sort_bytes,
                                   cols,
@@ -220,6 +283,8 @@ void TransposeWeighted(const IndexT* rows,
  * @param lwork Pointer to size of scratch workspace.
  * @param stream Optional. The cudaStream to launch the kernel asynchronously.
  * If not specified, will launch the kernel on default stream.
+ * @param end_bit Optional. Sort only key bits [0, end_bit); see
+ * TransposeUnweighted.
  */
 template <typename IndexT, typename WeightT>
 void Transpose(const IndexT* rows,
@@ -231,10 +296,18 @@ void Transpose(const IndexT* rows,
                WeightT* transpose_weights,
                char* work,
                size_t* lwork,
-               const cudaStream_t stream = 0) {
+               const cudaStream_t stream = 0,
+               const int end_bit = sizeof(IndexT) * 8) {
   if (weights == nullptr) {
-    TransposeUnweighted<IndexT>(
-        rows, cols, nnz, transpose_rows, transpose_cols, work, lwork, stream);
+    TransposeUnweighted<IndexT>(rows,
+                                cols,
+                                nnz,
+                                transpose_rows,
+                                transpose_cols,
+                                work,
+                                lwork,
+                                stream,
+                                end_bit);
   } else {
     TransposeWeighted<IndexT, WeightT>(rows,
                                        cols,
@@ -245,7 +318,8 @@ void Transpose(const IndexT* rows,
                                        transpose_weights,
                                        work,
                                        lwork,
-                                       stream);
+                                       stream,
+                                       end_bit);
   }
 }
 
