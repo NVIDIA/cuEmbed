@@ -1,4 +1,3 @@
-// clang-format off
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
@@ -15,7 +14,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// clang-format on
 
 #ifndef UTILS_INCLUDE_EMBEDDING_UTILS_H_
 #define UTILS_INCLUDE_EMBEDDING_UTILS_H_
@@ -30,6 +28,7 @@
 #include "absl/log/log.h"
 #include "absl/strings/str_format.h"
 #include "cuembed/include/embedding_lookup_types.cuh"
+#include "cuembed/include/fused_embedding_backward_optimizer_ops.cuh"
 #include "utils/include/embedding_allocation.h"
 
 #define CHECK_CUDA(cmd)                                                \
@@ -152,6 +151,40 @@ void RunBackwardReference(
     const int nnz,
     thrust::universal_vector<ElemT>* grad_embedding,
     thrust::universal_vector<IndexT>* inverse_mapping);
+
+template <typename WeightT, typename StateT, typename IndexT, typename OffsetT>
+void RunBackwardFusedAdam(
+    const thrust::device_vector<WeightT>& grad_y,
+    const thrust::device_vector<IndexT>& transpose_indices,
+    const thrust::device_vector<IndexT>& transpose_remapped_indices,
+    const thrust::device_vector<IndexT>& transpose_sample_ids,
+    thrust::device_vector<WeightT>* weights,
+    thrust::device_vector<StateT>* m_state,
+    thrust::device_vector<StateT>* v_state,
+    thrust::device_vector<float>* border_grad_scratch,
+    AdamMode adam_mode,
+    int embed_width,
+    OffsetT nnz,
+    float lr,
+    float beta1,
+    float beta2,
+    float eps,
+    float bc1,
+    float bc2,
+    int num_sms,
+    int sm_major);
+
+template <typename WeightT, typename IndexT, typename OffsetT>
+void RunBackwardFusedSgd(
+    const thrust::device_vector<WeightT>& grad_y,
+    const thrust::device_vector<IndexT>& transpose_indices,
+    const thrust::device_vector<IndexT>& transpose_remapped_indices,
+    const thrust::device_vector<IndexT>& transpose_sample_ids,
+    thrust::device_vector<WeightT>* weights,
+    thrust::device_vector<float>* border_grad_scratch,
+    int embed_width,
+    OffsetT nnz,
+    float lr);
 
 }  // namespace utils
 }  // namespace cuembed

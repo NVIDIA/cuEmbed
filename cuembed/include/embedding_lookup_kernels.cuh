@@ -1,4 +1,3 @@
-// clang-format off
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
@@ -15,7 +14,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// clang-format on
 
 //! \file
 #ifndef CUEMBED_INCLUDE_EMBEDDING_LOOKUP_KERNELS_CUH_
