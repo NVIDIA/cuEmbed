@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <thrust/device_vector.h>
 #include <thrust/execution_policy.h>
@@ -58,6 +59,11 @@ __host__ __device__ inline float ToFloat<__half>(__half x) {
   return __half2float(x);
 }
 
+template <>
+__host__ __device__ inline float ToFloat<__nv_bfloat16>(__nv_bfloat16 x) {
+  return __bfloat162float(x);
+}
+
 template <typename T>
 __host__ __device__ inline T FromFloat(float x);
 
@@ -69,6 +75,11 @@ __host__ __device__ inline float FromFloat<float>(float x) {
 template <>
 __host__ __device__ inline __half FromFloat<__half>(float x) {
   return __float2half(x);
+}
+
+template <>
+__host__ __device__ inline __nv_bfloat16 FromFloat<__nv_bfloat16>(float x) {
+  return __float2bfloat16_rn(x);
 }
 
 // Per-row-and-state-dtype tolerances chosen to match
@@ -697,7 +708,10 @@ TYPED_TEST_P(FusedAdamRefTest, KnownUpdateDetectsSkippedUpdateOrDroppedSlice) {
   constexpr int kNnz = kLong + kShort, kStep = 10;
   constexpr float kLr = 1.f, kBeta1 = 0.9f, kBeta2 = 0.999f, kEps = 1e-8f;
   // Updates are >= 8.6e-3 (row 2); a dropped slice moves row 1 by >= 2.1e-2.
-  constexpr float kTol = 1e-3f, kMinMove = 5 * kTol;
+  // Row 1 moves by ~0.46, where a bf16 ulp is ~2e-3: allow two ulps there.
+  constexpr float kTol = std::is_same_v<WeightT, __nv_bfloat16> ? 4e-3f : 1e-3f;
+  constexpr float kMinMove = 5e-3f;
+  static_assert(kTol < kMinMove, "a skipped update must exceed kTol");
   static_assert(kLong > 2 * kSlice, "row 1 must span three slices");
   for (AdamMode mode : {AdamMode::kAdamFast,
                         AdamMode::kSparseAdamFast,
@@ -814,17 +828,30 @@ struct FusedAdamTypeCombo {
 
 // Currently the public kernel accepts int32_t indices only; the Python
 // shim casts int64 down via cast_i64_to_i32_and_iota before calling.
-typedef ::testing::Types<FusedAdamTypeCombo<__half, float, int32_t>,
-                         FusedAdamTypeCombo<__half, float, int64_t>>
+typedef ::testing::Types<
+    FusedAdamTypeCombo<__half, float, int32_t>,
+    FusedAdamTypeCombo<__half, __nv_bfloat16, int32_t>,
+    FusedAdamTypeCombo<__nv_bfloat16, float, int32_t>,
+    FusedAdamTypeCombo<__nv_bfloat16, __nv_bfloat16, int32_t>,
+    FusedAdamTypeCombo<__half, float, int64_t>,
+    FusedAdamTypeCombo<__nv_bfloat16, __nv_bfloat16, int64_t>>
     FusedAdamTypes;
 
 class FusedAdamRefTestNames {
  public:
   template <typename T>
   static std::string GetName(int i) {
-    std::string name = std::is_same_v<typename T::IndexType, int32_t>
-                           ? "WeightHalf_StateFloat_Int32_"
-                           : "WeightHalf_StateFloat_Int64_";
+    using W = typename T::WeightType;
+    using S = typename T::StateType;
+    std::string name;
+    if constexpr (std::is_same_v<W, __half>)
+      name += "WeightHalf_";
+    else
+      name += "WeightBFloat16_";
+    if constexpr (std::is_same_v<S, float>)
+      name += "StateFloat_";
+    else
+      name += "StateBFloat16_";
     name += std::to_string(i);
     return name;
   }
@@ -967,7 +994,7 @@ TYPED_TEST_P(FusedSgdRefTest, AutomaticSliceDispatch) {
   }
 }
 
-// Every value and sum below is exactly representable in fp16, so the
+// Every value and sum below is exactly representable in fp16 and bf16, so the
 // result must match the reference bit for bit. Weights start at 0, so a kernel
 // that skips an update leaves 0 and fails (checked via the distance between the
 // expected and the initial weights). Rows 0..2 have 65 lookups each (their
@@ -1111,7 +1138,9 @@ TEST(FusedSgdLargeNnz, IntMaxLookups) {
 }
 
 typedef ::testing::Types<FusedSgdTypeCombo<__half, int32_t>,
-                         FusedSgdTypeCombo<__half, int64_t>>
+                         FusedSgdTypeCombo<__half, int64_t>,
+                         FusedSgdTypeCombo<__nv_bfloat16, int32_t>,
+                         FusedSgdTypeCombo<__nv_bfloat16, int64_t>>
     FusedSgdTypes;
 INSTANTIATE_TYPED_TEST_SUITE_P(FusedSgd, FusedSgdRefTest, FusedSgdTypes);
 

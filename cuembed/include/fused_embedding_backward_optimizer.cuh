@@ -19,6 +19,7 @@
 #ifndef CUEMBED_INCLUDE_FUSED_EMBEDDING_BACKWARD_OPTIMIZER_CUH_
 #define CUEMBED_INCLUDE_FUSED_EMBEDDING_BACKWARD_OPTIMIZER_CUH_
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -137,8 +138,8 @@ void LaunchFusedOptimizer(
  *                          and the per-lane update.
  * \tparam MathPolicy       StrictMath or FastMath -- sqrt/div intrinsics.
  * \tparam PaddingPolicy    ApplyRow0 or SkipRow0 -- whether row 0 is touched.
- * \tparam GradT            Weight / grad dtype (__half).
- * \tparam StateT           Optimizer state dtype (float).
+ * \tparam GradT            Weight / grad dtype (__half or __nv_bfloat16).
+ * \tparam StateT           Optimizer state dtype (float or __nv_bfloat16).
  * \tparam IndexT           Index dtype (int32_t or int64_t).
  *
  * embed_width must be a multiple of 8 in [8, 2048]; other values abort.

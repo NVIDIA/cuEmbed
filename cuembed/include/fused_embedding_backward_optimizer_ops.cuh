@@ -19,6 +19,7 @@
 #ifndef CUEMBED_INCLUDE_FUSED_EMBEDDING_BACKWARD_OPTIMIZER_OPS_CUH_
 #define CUEMBED_INCLUDE_FUSED_EMBEDDING_BACKWARD_OPTIMIZER_OPS_CUH_
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <cmath>
@@ -302,10 +303,10 @@ struct Optimizer {
     WPairT* hw = reinterpret_cast<WPairT*>(&w_packed);
 
     // 8-lane unroll.  Each iteration:
-    //   1. decode weight lane fp16 -> fp32
+    //   1. decode weight lane fp16/bf16 -> fp32
     //   2. read s[K] = { sb.v[0][lane], sb.v[1][lane], ... }
     //   3. call OptimizerPolicy::apply_lane (updates w_f, s[K] in place)
-    //   4. encode weight lane fp32 -> fp16
+    //   4. encode weight lane fp32 -> fp16/bf16
     //   5. write s[K] back into sb.v[*][lane]
     //
     // The pair-indexed decode/encode (hw[lane>>1].x / .y) matches today's
@@ -354,14 +355,20 @@ struct Optimizer {
     constexpr int kPair = Lane >> 1;
     constexpr bool kLanePairLo = ((Lane & 1) == 0);
 
-    // Decode weight lane fp16 -> fp32.  if constexpr on the pair-lane
+    // Decode weight lane fp16/bf16 -> fp32.  if constexpr on the pair-lane
     // index avoids the compiler having to dead-strip the unused branch.
-    static_assert(std::is_same_v<GradT, __half>, "GradT must be __half");
     float w_f;
-    if constexpr (kLanePairLo)
-      w_f = __half2float(hw[kPair].x);
-    else
-      w_f = __half2float(hw[kPair].y);
+    if constexpr (std::is_same_v<GradT, __half>) {
+      if constexpr (kLanePairLo)
+        w_f = __half2float(hw[kPair].x);
+      else
+        w_f = __half2float(hw[kPair].y);
+    } else {
+      if constexpr (kLanePairLo)
+        w_f = __bfloat162float(hw[kPair].x);
+      else
+        w_f = __bfloat162float(hw[kPair].y);
+    }
 
     // Materialize fp32 state lane vector.
     float s[StateSlots(K)];
@@ -376,12 +383,20 @@ struct Optimizer {
     _Pragma("unroll")
     for (int k = 0; k < K; ++k) sb.v[k][Lane] = s[k];
 
-    // Encode weight lane fp32 -> fp16.
-    const __half hv = __float2half(w_f);
-    if constexpr (kLanePairLo)
-      hw[kPair].x = hv;
-    else
-      hw[kPair].y = hv;
+    // Encode weight lane fp32 -> fp16/bf16.
+    if constexpr (std::is_same_v<GradT, __half>) {
+      const __half hv = __float2half(w_f);
+      if constexpr (kLanePairLo)
+        hw[kPair].x = hv;
+      else
+        hw[kPair].y = hv;
+    } else {
+      const __nv_bfloat16 bv = __float2bfloat16_rn(w_f);
+      if constexpr (kLanePairLo)
+        hw[kPair].x = bv;
+      else
+        hw[kPair].y = bv;
+    }
   }
 };
 

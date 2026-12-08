@@ -21,6 +21,7 @@
 #ifndef CUEMBED_INCLUDE_FUSED_EMBEDDING_BACKWARD_OPTIMIZER_TYPES_CUH_
 #define CUEMBED_INCLUDE_FUSED_EMBEDDING_BACKWARD_OPTIMIZER_TYPES_CUH_
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <type_traits>
@@ -47,7 +48,7 @@ struct StatePtrs {
  * Loaded once at gather, mutated through apply, stored once at store --
  * register-resident across the 8-lane unroll.  Byte-level identical to
  * today's adam_step_8wide load/encode sequence: an fp32 state is read as
- * two float4s.
+ * two float4s; a bf16 state is read as a uint4 and decoded per lane.
  */
 template <typename StateT, int N>
 struct StateLane;
@@ -84,6 +85,34 @@ struct StateLane<float, 8> {
   }
 };
 
+template <>
+struct StateLane<__nv_bfloat16, 8> {
+  __device__ __forceinline__ static void Load(
+      const __nv_bfloat16* __restrict__ p, float (&out)[8]) {
+    uint4 raw = *reinterpret_cast<const uint4*>(p);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    out[0] = __bfloat162float(b2[0].x);
+    out[1] = __bfloat162float(b2[0].y);
+    out[2] = __bfloat162float(b2[1].x);
+    out[3] = __bfloat162float(b2[1].y);
+    out[4] = __bfloat162float(b2[2].x);
+    out[5] = __bfloat162float(b2[2].y);
+    out[6] = __bfloat162float(b2[3].x);
+    out[7] = __bfloat162float(b2[3].y);
+  }
+
+  __device__ __forceinline__ static void Store(__nv_bfloat16* __restrict__ p,
+                                               const float (&in)[8]) {
+    uint4 raw;
+    __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&raw);
+    b2[0] = __floats2bfloat162_rn(in[0], in[1]);
+    b2[1] = __floats2bfloat162_rn(in[2], in[3]);
+    b2[2] = __floats2bfloat162_rn(in[4], in[5]);
+    b2[3] = __floats2bfloat162_rn(in[6], in[7]);
+    *reinterpret_cast<uint4*>(p) = raw;
+  }
+};
+
 /**
  * StateBundle<StateT, K, N> -- K state tensors x N lanes, register-resident
  * as fp32.  Loaded from K base pointers; stored back to the same set.
@@ -114,11 +143,11 @@ struct StateBundle {
 
 /**
  * Weight pack/unpack helpers, parameterized on GradT.  Stored register-
- * resident as one uint4 (4 regs) -- byte-equivalent to half8.
+ * resident as one uint4 (4 regs) -- byte-equivalent to half8 / bfloat16_8.
  * We do NOT take the address of an individual half-pair lane (that spills
  * under __launch_bounds__); the per-lane decode/encode is inlined.
  *
- * Encoding via half2 (vs scalar __half)
+ * Encoding via half2 / __nv_bfloat162 (vs scalar __half / __nv_bfloat16)
  * matters for nothing here -- we always write one lane at a time -- but
  * the half2 alias is what aligns with today's adam_step_8wide layout.
  */
@@ -140,6 +169,22 @@ struct WeightPack<__half> {
   }
 };
 
+template <>
+struct WeightPack<__nv_bfloat16> {
+  using Raw = uint4;
+  using PairT = __nv_bfloat162;
+
+  __device__ __forceinline__ static Raw Load(
+      const __nv_bfloat16* __restrict__ p) {
+    return *reinterpret_cast<const Raw*>(p);
+  }
+
+  __device__ __forceinline__ static void Store(__nv_bfloat16* __restrict__ p,
+                                               const Raw& raw) {
+    *reinterpret_cast<Raw*>(p) = raw;
+  }
+};
+
 // 8-element fp32 accumulator -- matches today's float4 acc_lo / float4 acc_hi
 // pair byte-for-byte; renamed for clarity and indexed lane-linearly.  Kept
 // as a POD (no constructor) so it lives in registers under __launch_bounds__.
@@ -154,7 +199,7 @@ __device__ __forceinline__ Acc8 ZeroAcc8() {
   return a;
 }
 
-// Decode 8 contiguous fp16 values into an Acc8.  Used by the
+// Decode 8 contiguous fp16 or bf16 values into an Acc8.  Used by the
 // kernel's gradient accumulator -- same byte ops as today's
 // load_vec8_as_float4 + per-lane fp32 += sequence.
 template <typename GradT>
@@ -162,16 +207,27 @@ __device__ __forceinline__ void Acc8AddVec8(
     Acc8& acc,  // NOLINT(runtime/references)
     const GradT* __restrict__ p) {
   const uint4 raw = *reinterpret_cast<const uint4*>(p);
-  static_assert(std::is_same_v<GradT, __half>, "GradT must be __half");
-  const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
-  acc.v[0] += __half2float(h2[0].x);
-  acc.v[1] += __half2float(h2[0].y);
-  acc.v[2] += __half2float(h2[1].x);
-  acc.v[3] += __half2float(h2[1].y);
-  acc.v[4] += __half2float(h2[2].x);
-  acc.v[5] += __half2float(h2[2].y);
-  acc.v[6] += __half2float(h2[3].x);
-  acc.v[7] += __half2float(h2[3].y);
+  if constexpr (std::is_same_v<GradT, __half>) {
+    const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+    acc.v[0] += __half2float(h2[0].x);
+    acc.v[1] += __half2float(h2[0].y);
+    acc.v[2] += __half2float(h2[1].x);
+    acc.v[3] += __half2float(h2[1].y);
+    acc.v[4] += __half2float(h2[2].x);
+    acc.v[5] += __half2float(h2[2].y);
+    acc.v[6] += __half2float(h2[3].x);
+    acc.v[7] += __half2float(h2[3].y);
+  } else {
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    acc.v[0] += __bfloat162float(b2[0].x);
+    acc.v[1] += __bfloat162float(b2[0].y);
+    acc.v[2] += __bfloat162float(b2[1].x);
+    acc.v[3] += __bfloat162float(b2[1].y);
+    acc.v[4] += __bfloat162float(b2[2].x);
+    acc.v[5] += __bfloat162float(b2[2].y);
+    acc.v[6] += __bfloat162float(b2[3].x);
+    acc.v[7] += __bfloat162float(b2[3].y);
+  }
 }
 
 // Eight atomic adds (one per lane) into border_grad; preserves today's
