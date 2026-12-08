@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <thrust/device_vector.h>
 
@@ -143,6 +144,8 @@ void RunBackwardFusedSgd(
 
 RUN_BACKWARD_FUSED_SGD_TEMPLATE(__half, int32_t);
 RUN_BACKWARD_FUSED_SGD_TEMPLATE(__half, int64_t);
+RUN_BACKWARD_FUSED_SGD_TEMPLATE(__nv_bfloat16, int32_t);
+RUN_BACKWARD_FUSED_SGD_TEMPLATE(__nv_bfloat16, int64_t);
 
 #undef RUN_BACKWARD_FUSED_SGD_TEMPLATE
 
@@ -168,11 +171,15 @@ RUN_BACKWARD_FUSED_SGD_TEMPLATE(__half, int64_t);
       int num_sms,                                                         \
       int sm_major);
 
-// Pre-instantiated (WeightT, StateT, IndexT) combos.  Each is implicitly 3
-// EmbeddingBackwardFusedOptimizer instantiations (one per AdamMode branch
-// above).
+// Pre-instantiate the four (WeightT, StateT) combos that match the public
+// PyTorch contract.  Each is implicitly 3 EmbeddingBackwardFusedOptimizer
+// instantiations (one per AdamMode branch above).
 RUN_BACKWARD_FUSED_ADAM_TEMPLATE(__half, float, int32_t, int);
+RUN_BACKWARD_FUSED_ADAM_TEMPLATE(__half, __nv_bfloat16, int32_t, int);
+RUN_BACKWARD_FUSED_ADAM_TEMPLATE(__nv_bfloat16, float, int32_t, int);
+RUN_BACKWARD_FUSED_ADAM_TEMPLATE(__nv_bfloat16, __nv_bfloat16, int32_t, int);
 RUN_BACKWARD_FUSED_ADAM_TEMPLATE(__half, float, int64_t, int);
+RUN_BACKWARD_FUSED_ADAM_TEMPLATE(__nv_bfloat16, __nv_bfloat16, int64_t, int);
 
 #undef RUN_BACKWARD_FUSED_ADAM_TEMPLATE
 
