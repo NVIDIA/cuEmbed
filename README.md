@@ -87,6 +87,10 @@ Binaries will be built into:
 - `build/tests`
 - `build/benchmarks`
 
+## PyTorch
+[pytorch/](pytorch/README.md) wraps cuEmbed as PyTorch ops, plus `FusedEmbeddingBag`, which fuses the optimizer
+(SGD or Adam) into backward. Examples are in [examples/pytorch](examples/pytorch).
+
 ## Benchmarks
 ### Full Suite Benchmarks
 To run benchmarks locally:
