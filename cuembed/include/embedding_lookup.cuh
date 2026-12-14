@@ -399,7 +399,8 @@ void ForwardMultiTable(const InputT* params,
  * Tables may differ in row count; all share embed_width. ret is [batch_size,
  * num_tables * embed_width]: sample s, table t is row s * num_tables + t.
  *
- * Supported element types: float and __half (also through GetElemT wrappers).
+ * Supported element types: float, __half and __nv_bfloat16 (also through
+ * GetElemT wrappers).
  * An empty batch or zero tables returns without launching. batch_size *
  * num_tables must fit in int.
  */
@@ -421,8 +422,10 @@ void EmbeddingForwardMultiTable(const InputT* params,
                                 OutputT* ret,
                                 const cudaStream_t stream = 0) {
   using ElemT = GetElemT<InputT>;
-  static_assert(std::is_same_v<ElemT, float> || std::is_same_v<ElemT, __half>,
-                "EmbeddingForwardMultiTable supports float and __half only");
+  static_assert(std::is_same_v<ElemT, float> || std::is_same_v<ElemT, __half> ||
+                    std::is_same_v<ElemT, __nv_bfloat16>,
+                "EmbeddingForwardMultiTable supports float, __half and "
+                "__nv_bfloat16");
   CUEMBED_ASSERT(mode == CombineMode::kSum || mode == CombineMode::kMean);
   CUEMBED_ASSERT((offsets != nullptr && num_hots == 0) ||
                  (offsets == nullptr && num_hots > 0));
