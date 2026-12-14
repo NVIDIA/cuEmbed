@@ -73,6 +73,9 @@ class EmbeddingRefTestNames {
     if (std::is_same_v<EmbedType, __half>) {
       test_name += std::string("Embed[half]");
     }
+    if (std::is_same_v<EmbedType, __nv_bfloat16>) {
+      test_name += std::string("Embed[bf16]");
+    }
     if (std::is_same_v<IndexType, int32_t>) {
       test_name += std::string("Index[int32]");
     }

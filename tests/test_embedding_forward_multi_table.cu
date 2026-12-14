@@ -17,6 +17,7 @@
  */
 // clang-format on
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <thrust/universal_vector.h>
 
@@ -354,6 +355,8 @@ TEST(EmbeddingForwardMultiTable, MatchesPerTableCalls) {
   CheckMultiTableForwardAll<float, int64_t>();
   CheckMultiTableForwardAll<__half, int32_t>();
   CheckMultiTableForwardAll<__half, int64_t>();
+  CheckMultiTableForwardAll<__nv_bfloat16, int32_t>();
+  CheckMultiTableForwardAll<__nv_bfloat16, int64_t>();
 }
 
 }  // namespace cuembed

@@ -19,6 +19,7 @@
 #ifndef CUEMBED_INCLUDE_EMBEDDING_LOOKUP_TYPES_CUH_
 #define CUEMBED_INCLUDE_EMBEDDING_LOOKUP_TYPES_CUH_
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 namespace cuembed {
@@ -35,6 +36,12 @@ half8;
 
 typedef struct __align__(8) { __half x, y, z, w; }
 half4;
+
+typedef struct __align__(16) { __nv_bfloat16 a, b, c, d, e, f, g, h; }
+bf16x8;
+
+typedef struct __align__(8) { __nv_bfloat16 x, y, z, w; }
+bf16x4;
 
 // VecCast functions for float <=> half, float2 <=> half2, float4 <=> half4, and
 // float8 <=> half8.
@@ -135,6 +142,121 @@ VecCast<float8, half8>(const half8& value) {
   return result;
 }
 
+// bf16 forward support: bf16 rows are loaded as bf16xN / __nv_bfloat162 and
+// reduced in fp32 (there is no bf16 math path).
+template <>
+__device__ __host__ __forceinline__ __nv_bfloat16
+VecCast<__nv_bfloat16, float>(const float& value) {
+  return __float2bfloat16(value);
+}
+
+template <>
+__device__ __host__ __forceinline__ float VecCast<float, __nv_bfloat16>(
+    const __nv_bfloat16& value) {
+  return __bfloat162float(value);
+}
+
+template <>
+__device__ __host__ __forceinline__ __nv_bfloat162
+VecCast<__nv_bfloat162, float2>(const float2& value) {
+  __nv_bfloat162 result;
+  result.x = __float2bfloat16(value.x);
+  result.y = __float2bfloat16(value.y);
+  return result;
+}
+
+template <>
+__device__ __host__ __forceinline__ float2
+VecCast<float2, __nv_bfloat162>(const __nv_bfloat162& value) {
+  float2 result;
+  result.x = __bfloat162float(value.x);
+  result.y = __bfloat162float(value.y);
+  return result;
+}
+
+template <>
+__device__ __host__ __forceinline__ bf16x4
+VecCast<bf16x4, float4>(const float4& value) {
+  bf16x4 result;
+  result.x = __float2bfloat16(value.x);
+  result.y = __float2bfloat16(value.y);
+  result.z = __float2bfloat16(value.z);
+  result.w = __float2bfloat16(value.w);
+  return result;
+}
+
+template <>
+__device__ __host__ __forceinline__ float4
+VecCast<float4, bf16x4>(const bf16x4& value) {
+  float4 result;
+  result.x = __bfloat162float(value.x);
+  result.y = __bfloat162float(value.y);
+  result.z = __bfloat162float(value.z);
+  result.w = __bfloat162float(value.w);
+  return result;
+}
+
+template <>
+__device__ __host__ __forceinline__ bf16x8
+VecCast<bf16x8, float8>(const float8& value) {
+  bf16x8 result;
+  result.a = __float2bfloat16(value.a);
+  result.b = __float2bfloat16(value.b);
+  result.c = __float2bfloat16(value.c);
+  result.d = __float2bfloat16(value.d);
+  result.e = __float2bfloat16(value.e);
+  result.f = __float2bfloat16(value.f);
+  result.g = __float2bfloat16(value.g);
+  result.h = __float2bfloat16(value.h);
+  return result;
+}
+
+template <>
+__device__ __host__ __forceinline__ float8
+VecCast<float8, bf16x8>(const bf16x8& value) {
+  float8 result;
+  result.a = __bfloat162float(value.a);
+  result.b = __bfloat162float(value.b);
+  result.c = __bfloat162float(value.c);
+  result.d = __bfloat162float(value.d);
+  result.e = __bfloat162float(value.e);
+  result.f = __bfloat162float(value.f);
+  result.g = __bfloat162float(value.g);
+  result.h = __bfloat162float(value.h);
+  return result;
+}
+
+__device__ __host__ __forceinline__ void operator+=(
+    float& lhs, const __nv_bfloat16& rhs) {  // NOLINT(runtime/references)
+  lhs += __bfloat162float(rhs);
+}
+
+__device__ __host__ __forceinline__ void operator+=(
+    float2& lhs, const __nv_bfloat162& rhs) {  // NOLINT(runtime/references)
+  lhs.x += __bfloat162float(rhs.x);
+  lhs.y += __bfloat162float(rhs.y);
+}
+
+__device__ __host__ __forceinline__ void operator+=(
+    float4& lhs, const bf16x4& rhs) {  // NOLINT(runtime/references)
+  lhs.x += __bfloat162float(rhs.x);
+  lhs.y += __bfloat162float(rhs.y);
+  lhs.z += __bfloat162float(rhs.z);
+  lhs.w += __bfloat162float(rhs.w);
+}
+
+__device__ __host__ __forceinline__ void operator+=(
+    float8& lhs, const bf16x8& rhs) {  // NOLINT(runtime/references)
+  lhs.a += __bfloat162float(rhs.a);
+  lhs.b += __bfloat162float(rhs.b);
+  lhs.c += __bfloat162float(rhs.c);
+  lhs.d += __bfloat162float(rhs.d);
+  lhs.e += __bfloat162float(rhs.e);
+  lhs.f += __bfloat162float(rhs.f);
+  lhs.g += __bfloat162float(rhs.g);
+  lhs.h += __bfloat162float(rhs.h);
+}
+
 __device__ __host__ __forceinline__ void operator+=(
     half8& lhs, half8 rhs) {  // NOLINT(runtime/references)
   lhs.a += rhs.a;
@@ -212,8 +334,8 @@ __device__ __host__ __forceinline__ void operator+=(
   lhs.h += __half2float(rhs.h);
 }
 
-__device__ __host__ __forceinline__ float8
-operator*(const float8& lhs, const float rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ float8 operator*(const float8& lhs,
+                                                     const float rhs) {
   float8 result;
   result.a = lhs.a * rhs;
   result.b = lhs.b * rhs;
@@ -226,8 +348,8 @@ operator*(const float8& lhs, const float rhs) {  // NOLINT(runtime/references)
   return result;
 }
 
-__device__ __host__ __forceinline__ float4
-operator*(const float4& lhs, const float rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ float4 operator*(const float4& lhs,
+                                                     const float rhs) {
   float4 result;
   result.x = lhs.x * rhs;
   result.y = lhs.y * rhs;
@@ -236,36 +358,36 @@ operator*(const float4& lhs, const float rhs) {  // NOLINT(runtime/references)
   return result;
 }
 
-__device__ __host__ __forceinline__ float2
-operator*(const float2& lhs, const float rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ float2 operator*(const float2& lhs,
+                                                     const float rhs) {
   float2 result;
   result.x = lhs.x * rhs;
   result.y = lhs.y * rhs;
   return result;
 }
 
-__device__ __host__ __forceinline__ float8
-operator*(const float8& lhs, const __half rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ float8 operator*(const float8& lhs,
+                                                     const __half rhs) {
   return lhs * __half2float(rhs);
 }
 
-__device__ __host__ __forceinline__ float4
-operator*(const float4& lhs, const __half rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ float4 operator*(const float4& lhs,
+                                                     const __half rhs) {
   return lhs * __half2float(rhs);
 }
 
-__device__ __host__ __forceinline__ float2
-operator*(const float2& lhs, const __half rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ float2 operator*(const float2& lhs,
+                                                     const __half rhs) {
   return lhs * __half2float(rhs);
 }
 
-__device__ __host__ __forceinline__ float operator*(
-    const float& lhs, const __half rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ float operator*(const float& lhs,
+                                                    const __half rhs) {
   return lhs * __half2float(rhs);
 }
 
-__device__ __host__ __forceinline__ half8
-operator*(const half8& lhs, const __half rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ half8 operator*(const half8& lhs,
+                                                    const __half rhs) {
   half8 result;
   result.a = lhs.a * rhs;
   result.b = lhs.b * rhs;
@@ -278,8 +400,8 @@ operator*(const half8& lhs, const __half rhs) {  // NOLINT(runtime/references)
   return result;
 }
 
-__device__ __host__ __forceinline__ half4
-operator*(const half4& lhs, const __half rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ half4 operator*(const half4& lhs,
+                                                    const __half rhs) {
   half4 result;
   result.x = lhs.x * rhs;
   result.y = lhs.y * rhs;
@@ -288,32 +410,52 @@ operator*(const half4& lhs, const __half rhs) {  // NOLINT(runtime/references)
   return result;
 }
 
-__device__ __host__ __forceinline__ half2
-operator*(const half2& lhs, const __half rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ half2 operator*(const half2& lhs,
+                                                    const __half rhs) {
   half2 result;
   result.x = lhs.x * rhs;
   result.y = lhs.y * rhs;
   return result;
 }
 
-__device__ __host__ __forceinline__ half8
-operator*(const half8& lhs, const float rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ half8 operator*(const half8& lhs,
+                                                    const float rhs) {
   return lhs * __float2half(rhs);
 }
 
-__device__ __host__ __forceinline__ half4
-operator*(const half4& lhs, const float rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ half4 operator*(const half4& lhs,
+                                                    const float rhs) {
   return lhs * __float2half(rhs);
 }
 
-__device__ __host__ __forceinline__ half2
-operator*(const half2& lhs, const float rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ half2 operator*(const half2& lhs,
+                                                    const float rhs) {
   return lhs * __float2half(rhs);
 }
 
-__device__ __host__ __forceinline__ half
-operator*(const half& lhs, const float rhs) {  // NOLINT(runtime/references)
+__device__ __host__ __forceinline__ half operator*(const half& lhs,
+                                                   const float rhs) {
   return lhs * __float2half(rhs);
+}
+
+__device__ __host__ __forceinline__ float8 operator*(const float8& lhs,
+                                                     const __nv_bfloat16 rhs) {
+  return lhs * __bfloat162float(rhs);
+}
+
+__device__ __host__ __forceinline__ float4 operator*(const float4& lhs,
+                                                     const __nv_bfloat16 rhs) {
+  return lhs * __bfloat162float(rhs);
+}
+
+__device__ __host__ __forceinline__ float2 operator*(const float2& lhs,
+                                                     const __nv_bfloat16 rhs) {
+  return lhs * __bfloat162float(rhs);
+}
+
+__device__ __host__ __forceinline__ float operator*(const float& lhs,
+                                                    const __nv_bfloat16 rhs) {
+  return lhs * __bfloat162float(rhs);
 }
 
 // Atomic functions for vector types
@@ -568,6 +710,30 @@ struct VecTypeHelper<__half, 2, false> {
 template <>
 struct VecTypeHelper<__half, 1, false> {
   using LoadType = __half;
+  using ReduceType = float;
+};
+
+template <>
+struct VecTypeHelper<__nv_bfloat16, 8, false> {
+  using LoadType = bf16x8;
+  using ReduceType = float8;
+};
+
+template <>
+struct VecTypeHelper<__nv_bfloat16, 4, false> {
+  using LoadType = bf16x4;
+  using ReduceType = float4;
+};
+
+template <>
+struct VecTypeHelper<__nv_bfloat16, 2, false> {
+  using LoadType = __nv_bfloat162;
+  using ReduceType = float2;
+};
+
+template <>
+struct VecTypeHelper<__nv_bfloat16, 1, false> {
+  using LoadType = __nv_bfloat16;
   using ReduceType = float;
 };
 
