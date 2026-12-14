@@ -25,7 +25,11 @@ set(ABSL_PROPAGATE_CXX_STD ON)
 
 option(BUILD_TESTS "Build the tests" ON)
 option(BUILD_BENCHMARKS "Build the benchmarks" ON)
-option(BUILD_EXAMPLES "Build examples" OFF)
+option(BUILD_EXAMPLES "Build examples (needs BUILD_PYTORCH; turns it on)" OFF)
+option(BUILD_PYTORCH "Build the PyTorch integration (pytorch/)" OFF)
+if (BUILD_EXAMPLES)
+    set(BUILD_PYTORCH ON)
+endif()
 
 find_package(CUDAToolkit)
 
@@ -45,6 +49,7 @@ endif()
 
 # Setup tests
 if(BUILD_TESTS)
+    enable_testing()
     add_subdirectory(third_party/gtest)
     add_subdirectory(tests)
 endif()
@@ -54,7 +59,7 @@ if (BUILD_BENCHMARKS)
     add_subdirectory(benchmarks)
 endif()
 
-# Examples
-if (BUILD_EXAMPLES)
-    add_subdirectory(examples/pytorch)
+# PyTorch integration (examples/pytorch uses it).
+if (BUILD_PYTORCH)
+    add_subdirectory(pytorch)
 endif()

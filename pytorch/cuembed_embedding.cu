@@ -1,0 +1,554 @@
+// Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/extension.h>
+#include <torch/library.h>
+
+#include <algorithm>
+#include <limits>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "cuembed/include/embedding_lookup.cuh"
+#include "cuembed/include/fused_embedding_backward_optimizer.cuh"
+#include "cuembed/include/index_transforms.cuh"
+
+// PyTorch op implementations; registered as cuembed_pyt::cuembed_* below.
+namespace cuembed_torch {
+
+// T is float, __half or __nv_bfloat16; output and per-sample weights have the
+// params dtype; sums accumulate in fp32.
+template <typename T>
+void Forward(const torch::Tensor& params,
+             const torch::Tensor& indices,
+             const torch::Tensor& offsets,
+             const torch::Tensor& weights,
+             const torch::Tensor& outputs) {
+  using IndexType = int64_t;
+  cuembed::EmbeddingForward<T, T, IndexType, IndexType>(
+      reinterpret_cast<const T*>(params.data_ptr()),
+      params.size(1),
+      indices.data_ptr<IndexType>(),
+      offsets.data_ptr<IndexType>(),
+      weights.defined() ? reinterpret_cast<const T*>(weights.data_ptr())
+                        : nullptr,
+      offsets.numel() - 1,
+      /*num_hots=*/0,
+      cuembed::CombineMode::kSum,
+      reinterpret_cast<T*>(outputs.mutable_data_ptr()),
+      at::cuda::getCurrentCUDAStream());
+}
+
+torch::Tensor EmbeddingForward(const torch::Tensor params,
+                               const torch::Tensor indices,
+                               const torch::Tensor offsets,
+                               const torch::Tensor weights,
+                               const std::string mode) {
+  AT_ASSERT(indices.is_cuda());
+  AT_ASSERT(offsets.is_cuda());
+  AT_ASSERT(params.is_cuda());
+  if (weights.defined()) {
+    AT_ASSERT(weights.scalar_type() == params.scalar_type());
+  }
+  AT_ASSERT(indices.scalar_type() == torch::ScalarType::Long);
+  AT_ASSERT(offsets.scalar_type() == torch::ScalarType::Long);
+  AT_ASSERT(mode == "sum");
+
+  int embed_width = params.size(1);
+  int batch_size = offsets.numel() - 1;
+  auto outputs = torch::empty({batch_size, embed_width}, params.options());
+
+  auto params_c = params.contiguous();
+  auto indices_c = indices.contiguous();
+  auto offsets_c = offsets.contiguous();
+  auto weights_c = weights.defined() ? weights.contiguous() : weights;
+  switch (params.scalar_type()) {
+    case torch::kFloat:
+      Forward<float>(params_c, indices_c, offsets_c, weights_c, outputs);
+      break;
+    case torch::kHalf:
+      Forward<__half>(params_c, indices_c, offsets_c, weights_c, outputs);
+      break;
+    case torch::kBFloat16:
+      Forward<__nv_bfloat16>(
+          params_c, indices_c, offsets_c, weights_c, outputs);
+      break;
+    default:
+      TORCH_CHECK(false, "params must be fp32, fp16 or bf16");
+  }
+  return outputs;
+}
+
+// Several tables of one width, concatenated in params; table t starts at row
+// table_row_offsets[t] (int64, num_tables + 1 entries). Bags are table-major
+// (bag t * batch + s is sample s of table t) with table-local indices. Returns
+// [batch, num_tables * D] in the params dtype: sample s, table t at columns
+// t * D. Sum pooling, fp32 accumulate.
+template <typename T>
+void ForwardMultiTable(const torch::Tensor& params,
+                       const torch::Tensor& indices,
+                       const torch::Tensor& offsets,
+                       const torch::Tensor& table_row_offsets,
+                       const torch::Tensor& outputs) {
+  const int num_tables = table_row_offsets.numel() - 1;
+  cuembed::EmbeddingForwardMultiTable<T, T, int64_t, int64_t>(
+      reinterpret_cast<const T*>(params.data_ptr()),
+      params.size(1),
+      indices.data_ptr<int64_t>(),
+      offsets.data_ptr<int64_t>(),
+      /*weights=*/nullptr,
+      (offsets.numel() - 1) / num_tables,
+      num_tables,
+      table_row_offsets.data_ptr<int64_t>(),
+      /*num_hots=*/0,
+      cuembed::CombineMode::kSum,
+      reinterpret_cast<T*>(outputs.mutable_data_ptr()),
+      at::cuda::getCurrentCUDAStream());
+}
+
+torch::Tensor EmbeddingForwardMultiTable(
+    const torch::Tensor params,
+    const torch::Tensor indices,
+    const torch::Tensor offsets,
+    const torch::Tensor table_row_offsets) {
+  TORCH_CHECK(params.is_cuda() && params.dim() == 2);
+  for (const auto& t : {indices, offsets, table_row_offsets}) {
+    TORCH_CHECK(t.device() == params.device(),
+                "inputs must be on params' device");
+    TORCH_CHECK(t.scalar_type() == torch::kLong, "ids/offsets must be int64");
+  }
+  const int64_t num_tables = table_row_offsets.numel() - 1;
+  TORCH_CHECK(num_tables >= 1, "need at least one table");
+  TORCH_CHECK((offsets.numel() - 1) % num_tables == 0,
+              "number of bags must be a multiple of the number of tables");
+  const int64_t batch_size = (offsets.numel() - 1) / num_tables;
+  const c10::cuda::CUDAGuard device_guard(params.device());
+  auto outputs =
+      torch::empty({batch_size, num_tables * params.size(1)}, params.options());
+  auto params_c = params.contiguous();
+  auto indices_c = indices.contiguous();
+  auto offsets_c = offsets.contiguous();
+  auto tro_c = table_row_offsets.contiguous();
+  switch (params.scalar_type()) {
+    case torch::kFloat:
+      ForwardMultiTable<float>(params_c, indices_c, offsets_c, tro_c, outputs);
+      break;
+    case torch::kHalf:
+      ForwardMultiTable<__half>(params_c, indices_c, offsets_c, tro_c, outputs);
+      break;
+    case torch::kBFloat16:
+      ForwardMultiTable<__nv_bfloat16>(
+          params_c, indices_c, offsets_c, tro_c, outputs);
+      break;
+    default:
+      TORCH_CHECK(false, "params must be fp32, fp16 or bf16");
+  }
+  return outputs;
+}
+
+torch::Tensor ExtractRowIdsFromCsr(const torch::Tensor offsets,
+                                   const int64_t nnz) {
+  AT_ASSERT(offsets.is_cuda());
+  AT_ASSERT(offsets.scalar_type() == torch::ScalarType::Long);
+  using IndexType = int64_t;
+
+  int batch_size = offsets.size(0);
+  auto row_ids = torch::empty(nnz, offsets.options());
+  auto offsets_c = offsets.contiguous();
+  cuembed::ExtractRowIdsFromCSR(offsets_c.data_ptr<IndexType>(),
+                                batch_size,
+                                row_ids.mutable_data_ptr<IndexType>(),
+                                at::cuda::getCurrentCUDAStream());
+  return row_ids;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> Transpose(
+    const torch::Tensor rows,
+    const torch::Tensor cols,
+    const torch::Tensor weights) {
+  AT_ASSERT(rows.is_cuda());
+  AT_ASSERT(cols.is_cuda());
+  AT_ASSERT(rows.scalar_type() == torch::ScalarType::Long);
+  AT_ASSERT(cols.scalar_type() == torch::ScalarType::Long);
+  if (weights.defined()) {
+    AT_ASSERT(weights.scalar_type() == torch::ScalarType::Float);
+  }
+
+  int nnz = rows.size(0);
+  using IndexType = int64_t;
+  auto rows_c = rows.contiguous();
+  auto cols_c = cols.contiguous();
+  auto weights_c = weights.defined() ? weights.contiguous() : weights;
+  auto transpose_rows = torch::empty(nnz, rows.options());
+  auto transpose_cols = torch::empty(nnz, cols.options());
+
+  // TODO(niskos): Propely return a None tensor if there are no weights
+  auto transpose_weights_size = weights.defined() ? nnz : 0;
+  auto transpose_weights = torch::empty(
+      transpose_weights_size, at::device(rows.device()).dtype(at::kFloat));
+
+  size_t lwork = 0;
+  cuembed::Transpose<IndexType, float>(
+      rows_c.data_ptr<IndexType>(),
+      cols_c.data_ptr<IndexType>(),
+      weights_c.defined() ? weights_c.data_ptr<float>() : nullptr,
+      nnz,
+      transpose_rows.mutable_data_ptr<IndexType>(),
+      transpose_cols.mutable_data_ptr<IndexType>(),
+      transpose_weights.mutable_data_ptr<float>(),
+      /*work=*/nullptr,
+      &lwork,
+      at::cuda::getCurrentCUDAStream());
+  auto work = torch::empty(lwork, at::device(rows.device()).dtype(at::kByte));
+  cuembed::Transpose<IndexType, float>(
+      rows_c.data_ptr<IndexType>(),
+      cols_c.data_ptr<IndexType>(),
+      weights_c.defined() ? weights_c.data_ptr<float>() : nullptr,
+      nnz,
+      transpose_rows.mutable_data_ptr<IndexType>(),
+      transpose_cols.mutable_data_ptr<IndexType>(),
+      transpose_weights.mutable_data_ptr<float>(),
+      reinterpret_cast<char*>(work.mutable_data_ptr<uint8_t>()),
+      &lwork,
+      at::cuda::getCurrentCUDAStream());
+  return {transpose_rows, transpose_cols, transpose_weights};
+}
+
+torch::Tensor EmbeddingBackward(const torch::Tensor y_grad,
+                                const int64_t num_categories,
+                                const torch::Tensor transpose_indices,
+                                const torch::Tensor transpose_sample_ids,
+                                const torch::Tensor transpose_weights) {
+  AT_ASSERT(transpose_indices.is_cuda());
+  AT_ASSERT(transpose_sample_ids.is_cuda());
+  AT_ASSERT(y_grad.is_cuda());
+
+  AT_ASSERT(transpose_indices.scalar_type() == torch::ScalarType::Long);
+  AT_ASSERT(transpose_sample_ids.scalar_type() == torch::ScalarType::Long);
+  AT_ASSERT(y_grad.scalar_type() == torch::ScalarType::Float);
+  using IndexType = int64_t;
+
+  // Allocate grad_embedding
+  int embed_width = y_grad.size(1);
+  int nnz = transpose_indices.size(0);
+  auto grad_embedding =
+      torch::zeros(num_categories * embed_width, y_grad.options());
+
+  auto y_grad_c = y_grad.contiguous();
+  auto transpose_indices_c = transpose_indices.contiguous();
+  auto transpose_sample_ids_c = transpose_sample_ids.contiguous();
+  auto transpose_weights_c = transpose_weights.defined()
+                                 ? transpose_weights.contiguous()
+                                 : transpose_weights;
+
+  // Call backward
+  cuembed::EmbeddingBackward<float, IndexType>(
+      y_grad_c.data_ptr<float>(),
+      embed_width,
+      num_categories,
+      nnz,
+      transpose_indices_c.data_ptr<IndexType>(),
+      transpose_sample_ids_c.data_ptr<IndexType>(),
+      /*transpose_remapped_indices=*/nullptr,
+      transpose_weights_c.defined() ? transpose_weights_c.data_ptr<float>()
+                                    : nullptr,
+      /*skip_grad_init=*/true,
+      grad_embedding.mutable_data_ptr<float>(),
+      /*inverse_mapping=*/nullptr,
+      at::cuda::getCurrentCUDAStream());
+
+  return grad_embedding.reshape({num_categories, embed_width});
+}
+
+// Fused embedding backward + optimizer step for a sum-pooled, unweighted
+// EmbeddingBag (CSR offsets, include_last_offset=True). Updates weight (fp16 or
+// bf16) and the optimizer states (fp32 or bf16) in place; no dense grad.
+//   optimizer "sgd":         w -= lr * g                          (no states)
+//   optimizer "sparse_adam": torch.optim.SparseAdam math, 2 states (m, v);
+//                            row 0 is padding and is never updated.
+//   optimizer "adam":        Apex/FBGEMM Adam (eps inside sqrt), 2 states.
+// border is an fp32 scratch of >= nnz * D elements that must be all zero; the
+// kernels leave it zero. step is the 1-based Adam step (bias correction).
+template <typename GradT, typename StateT>
+void FusedStep(const torch::Tensor& weight,
+               const std::vector<torch::Tensor>& states,
+               const torch::Tensor& grad,
+               const torch::Tensor& t_rows,
+               const torch::Tensor& t_cols,
+               const torch::Tensor& remapped,
+               const torch::Tensor& border,
+               const std::string& optimizer,
+               double lr,
+               double beta1,
+               double beta2,
+               double eps,
+               int64_t step) {
+  using IndexT = int64_t;
+  const int nnz = t_rows.numel();
+  const int embed_width = weight.size(1);
+  auto w = reinterpret_cast<GradT*>(weight.data_ptr());
+  auto g = reinterpret_cast<const GradT*>(grad.data_ptr());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto run =
+      [&](auto policy, auto math, auto padding, auto states_p, auto hyper) {
+        cuembed::EmbeddingBackwardFusedOptimizer<decltype(policy),
+                                                 decltype(math),
+                                                 decltype(padding),
+                                                 GradT,
+                                                 StateT,
+                                                 IndexT>(
+            w,
+            states_p,
+            g,
+            t_rows.data_ptr<IndexT>(),
+            t_cols.data_ptr<IndexT>(),
+            remapped.data_ptr<IndexT>(),
+            border.data_ptr<float>(),
+            nnz,
+            embed_width,
+            hyper,
+            stream);
+      };
+  if (optimizer == "sgd") {
+    TORCH_CHECK(states.empty(), "sgd takes no states");
+    run(cuembed::SgdPolicy{},
+        cuembed::FastMath{},
+        cuembed::ApplyRow0{},
+        cuembed::StatePtrs<StateT, cuembed::SgdPolicy::kStateCount>{},
+        cuembed::SgdPolicy::make_hyper(lr));
+    return;
+  }
+  TORCH_CHECK(states.size() == 2, optimizer, " takes 2 states (m, v)");
+  cuembed::StatePtrs<StateT, cuembed::AdamPolicy::kStateCount> sp;
+  for (int k = 0; k < 2; ++k) {
+    sp.p[k] = reinterpret_cast<StateT*>(states[k].data_ptr());
+  }
+  float bc1 = 0.f, bc2 = 0.f;
+  cuembed::AdamBiasCorrection(step, beta1, beta2, &bc1, &bc2);
+  const auto hyper =
+      cuembed::AdamPolicy::make_hyper(lr, beta1, beta2, eps, bc1, bc2);
+  if (optimizer == "sparse_adam") {
+    run(cuembed::AdamPolicy{},
+        cuembed::StrictMath{},
+        cuembed::SkipRow0{},
+        sp,
+        hyper);
+  } else if (optimizer == "adam") {
+    run(cuembed::AdamPolicy{},
+        cuembed::FastMath{},
+        cuembed::ApplyRow0{},
+        sp,
+        hyper);
+  } else {
+    TORCH_CHECK(false, "unknown optimizer ", optimizer);
+  }
+}
+
+void FusedBackwardOptimizer(
+    torch::Tensor weight,
+    std::vector<torch::Tensor> states,
+    const torch::Tensor grad,
+    const torch::Tensor indices,
+    const torch::Tensor offsets,
+    torch::Tensor border,
+    const std::string optimizer,
+    double lr,
+    double beta1,
+    double beta2,
+    double eps,
+    int64_t step,
+    const std::optional<torch::Tensor> table_row_offsets) {
+  using IndexT = int64_t;
+  TORCH_CHECK(weight.is_cuda() && weight.is_contiguous() && weight.dim() == 2);
+  const auto device = weight.device();
+  for (const auto& t : {grad, indices, offsets, border}) {
+    TORCH_CHECK(t.device() == device, "inputs must be on weight's device");
+  }
+  const bool multi_table = table_row_offsets.has_value();
+  if (multi_table) {
+    TORCH_CHECK(table_row_offsets->device() == device &&
+                    table_row_offsets->scalar_type() == torch::kLong &&
+                    table_row_offsets->numel() >= 2,
+                "table_row_offsets must be int64 with num_tables + 1 entries "
+                "on weight's device");
+  }
+  TORCH_CHECK(grad.scalar_type() == weight.scalar_type(),
+              "grad must match weight dtype");
+  TORCH_CHECK(indices.scalar_type() == torch::kLong &&
+              offsets.scalar_type() == torch::kLong);
+  TORCH_CHECK(border.scalar_type() == torch::kFloat && border.is_contiguous());
+  const int64_t nnz = indices.numel();
+  const int64_t batch_size = offsets.numel() - 1;
+  const int64_t embed_width = weight.size(1);
+  TORCH_CHECK(
+      embed_width % 8 == 0 && embed_width >= 8 && embed_width <= 2048,
+      "fused optimizer needs embedding_dim a multiple of 8 in [8, 2048]");
+  // Multi-table: offsets has num_tables * batch bags (table-major) and grad is
+  // [batch, num_tables * D]; single table: grad is [bags, D].
+  const int64_t num_tables =
+      multi_table ? table_row_offsets->numel() - 1 : int64_t{1};
+  TORCH_CHECK(batch_size % num_tables == 0,
+              "number of bags must be a multiple of the number of tables");
+  TORCH_CHECK(grad.dim() == 2 && grad.size(0) == batch_size / num_tables &&
+                  grad.size(1) == num_tables * embed_width,
+              "grad shape does not match the bags");
+  TORCH_CHECK(border.numel() >= nnz * embed_width, "border too small");
+  TORCH_CHECK(nnz <= std::numeric_limits<int>::max());
+  for (const auto& s : states) {
+    TORCH_CHECK(s.device() == device && s.is_contiguous() &&
+                s.sizes() == weight.sizes() &&
+                s.scalar_type() == states[0].scalar_type());
+  }
+  if (nnz == 0) return;
+  const c10::cuda::CUDAGuard device_guard(device);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto grad_c = grad.contiguous();
+  auto indices_c = indices.contiguous();
+  auto offsets_c = offsets.contiguous();
+  auto opts = indices.options();
+  // Bad offsets or ids would make the kernels below write out of bounds.
+  TORCH_CHECK(
+      offsets.numel() >= 1 && ((offsets_c[0] == 0) & (offsets_c[-1] == nnz) &
+                               (offsets_c.diff() >= 0).all())
+                                  .item<bool>(),
+      "offsets must start at 0, never decrease and end at nnz");
+
+  // grad row and weight row of each lookup, then sort lookups by weight row.
+  // Single table: the grad row is the bag id and the weight row the index.
+  auto grad_rows = torch::empty(nnz, opts);
+  auto weight_rows = multi_table ? torch::empty(nnz, opts) : indices_c;
+  if (multi_table) {
+    TORCH_CHECK(batch_size / num_tables <= std::numeric_limits<int>::max());
+    cuembed::ExtractMultiTableRowIds<IndexT, IndexT, IndexT>(
+        indices_c.data_ptr<IndexT>(),
+        offsets_c.data_ptr<IndexT>(),
+        static_cast<int>(batch_size / num_tables),
+        static_cast<int>(num_tables),
+        table_row_offsets->contiguous().data_ptr<int64_t>(),
+        weight_rows.mutable_data_ptr<IndexT>(),
+        grad_rows.mutable_data_ptr<IndexT>(),
+        stream);
+  } else {
+    cuembed::ExtractRowIdsFromCSR(offsets_c.data_ptr<IndexT>(),
+                                  batch_size,
+                                  grad_rows.mutable_data_ptr<IndexT>(),
+                                  stream);
+  }
+  TORCH_CHECK(
+      ((weight_rows >= 0) & (weight_rows < weight.size(0))).all().item<bool>(),
+      "ids out of range");
+  auto t_rows = torch::empty(nnz, opts);
+  auto t_cols = torch::empty(nnz, opts);
+  auto remapped = torch::empty(nnz, opts);
+  int end_bit = 1;
+  while (end_bit < 63 && (int64_t{1} << end_bit) < weight.size(0)) ++end_bit;
+  size_t lsort = 0, lscan = 0;
+  cuembed::TransposeUnweighted<IndexT>(/*rows=*/nullptr,
+                                       /*cols=*/nullptr,
+                                       nnz,
+                                       /*transpose_rows=*/nullptr,
+                                       /*transpose_cols=*/nullptr,
+                                       /*work=*/nullptr,
+                                       &lsort,
+                                       stream,
+                                       end_bit);
+  cuembed::ComputeCompressedGradIndices<IndexT>(
+      /*indices=*/nullptr,
+      nnz,
+      /*remapped_indices=*/nullptr,
+      /*work=*/nullptr,
+      &lscan,
+      stream);
+  auto work = torch::empty(std::max(lsort, lscan),
+                           indices.options().dtype(torch::kByte));
+  auto work_p = reinterpret_cast<char*>(work.mutable_data_ptr<uint8_t>());
+  cuembed::TransposeUnweighted<IndexT>(grad_rows.data_ptr<IndexT>(),
+                                       weight_rows.data_ptr<IndexT>(),
+                                       nnz,
+                                       t_rows.mutable_data_ptr<IndexT>(),
+                                       t_cols.mutable_data_ptr<IndexT>(),
+                                       work_p,
+                                       &lsort,
+                                       stream,
+                                       end_bit);
+  cuembed::ComputeCompressedGradIndices<IndexT>(
+      t_rows.data_ptr<IndexT>(),
+      nnz,
+      remapped.mutable_data_ptr<IndexT>(),
+      work_p,
+      &lscan,
+      stream);
+
+  const bool bf16_state =
+      !states.empty() && states[0].scalar_type() == torch::kBFloat16;
+  TORCH_CHECK(states.empty() || bf16_state ||
+              states[0].scalar_type() == torch::kFloat);
+#define CUEMBED_FUSED_STEP(G, S) \
+  FusedStep<G, S>(weight,        \
+                  states,        \
+                  grad_c,        \
+                  t_rows,        \
+                  t_cols,        \
+                  remapped,      \
+                  border,        \
+                  optimizer,     \
+                  lr,            \
+                  beta1,         \
+                  beta2,         \
+                  eps,           \
+                  step)
+  if (weight.scalar_type() == torch::kHalf) {
+    if (bf16_state)
+      CUEMBED_FUSED_STEP(__half, __nv_bfloat16);
+    else
+      CUEMBED_FUSED_STEP(__half, float);
+  } else if (weight.scalar_type() == torch::kBFloat16) {
+    if (bf16_state)
+      CUEMBED_FUSED_STEP(__nv_bfloat16, __nv_bfloat16);
+    else
+      CUEMBED_FUSED_STEP(__nv_bfloat16, float);
+  } else {
+    TORCH_CHECK(false, "weight must be fp16 or bf16");
+  }
+#undef CUEMBED_FUSED_STEP
+}
+
+}  // namespace cuembed_torch
+
+TORCH_LIBRARY(cuembed_pyt, m) {
+  m.def(
+      "cuembed_extract_row_ids_from_csr(Tensor offsets, int nnz)"
+      " ->Tensor");
+  m.def(
+      "cuembed_transpose(Tensor rows, Tensor cols, Tensor weights) ->"
+      " (Tensor, Tensor, Tensor)");
+  m.def(
+      "cuembed_embedding_forward(Tensor params, Tensor indices,"
+      " Tensor offsets, Tensor weights, str mode) -> Tensor");
+  m.def(
+      "cuembed_embedding_backward(Tensor y_grad, int num_categories,"
+      " Tensor transpose_indices, Tensor transpose_sample_ids, Tensor "
+      "transpose_weights) -> Tensor");
+  m.def(
+      "cuembed_fused_backward_optimizer(Tensor(a!) weight, Tensor(b!)[] "
+      "states, Tensor grad, Tensor indices, Tensor offsets, Tensor(c!) border,"
+      " str optimizer, float lr, float beta1, float beta2, float eps, int step,"
+      " Tensor? table_row_offsets=None) -> ()");
+  m.def(
+      "cuembed_embedding_forward_multi_table(Tensor params, Tensor indices,"
+      " Tensor offsets, Tensor table_row_offsets) -> Tensor");
+}
+
+TORCH_LIBRARY_IMPL(cuembed_pyt, CUDA, m) {
+  m.impl("cuembed_extract_row_ids_from_csr",
+         &cuembed_torch::ExtractRowIdsFromCsr);
+  m.impl("cuembed_transpose", &cuembed_torch::Transpose);
+  m.impl("cuembed_embedding_forward", &cuembed_torch::EmbeddingForward);
+  m.impl("cuembed_embedding_backward", &cuembed_torch::EmbeddingBackward);
+  m.impl("cuembed_fused_backward_optimizer",
+         &cuembed_torch::FusedBackwardOptimizer);
+  m.impl("cuembed_embedding_forward_multi_table",
+         &cuembed_torch::EmbeddingForwardMultiTable);
+}
