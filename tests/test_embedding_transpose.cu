@@ -478,4 +478,92 @@ TEST(ExtractRowIds, EmptyBatchIsNoop) {
   EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
 
+// Zero lookups or zero bags launch nothing, and leave outputs alone; the
+// gradient is still zeroed.
+TEST(EmptyInputs, AreNoops) {
+  thrust::universal_vector<int64_t> ids(4, 7), ids2(4, 7), ids3(4, 7);
+  thrust::universal_vector<float> w(4, 1.f), w2(4, 1.f), grad(8, 1.f);
+  ExtractRowIdsFromFixed(0, 4, ids.data().get());
+  ExtractRowIdsForConcat(0, ids.data().get());
+  size_t lwork = 0;
+  Transpose(ids.data().get(),
+            ids.data().get(),
+            w.data().get(),
+            0,
+            ids2.data().get(),
+            ids3.data().get(),
+            w2.data().get(),
+            nullptr,
+            &lwork);
+  size_t lscan = 0;
+  ComputeCompressedGradIndices(
+      ids.data().get(), 0, ids2.data().get(), nullptr, &lscan);
+  thrust::universal_vector<char> work(std::max(lwork, lscan) + 1);
+  Transpose(ids.data().get(),
+            ids.data().get(),
+            w.data().get(),
+            0,
+            ids2.data().get(),
+            ids3.data().get(),
+            w2.data().get(),
+            work.data().get(),
+            &lwork);
+  ComputeCompressedGradIndices(
+      ids.data().get(), 0, ids2.data().get(), work.data().get(), &lscan);
+  for (int64_t* remap : {static_cast<int64_t*>(nullptr), ids2.data().get()}) {
+    EmbeddingBackward(w.data().get(),
+                      4,
+                      2,
+                      0,
+                      ids.data().get(),
+                      ids.data().get(),
+                      remap,
+                      w.data().get(),
+                      /*skip_grad_init=*/false,
+                      grad.data().get(),
+                      ids3.data().get());
+  }
+  EmbeddingForward<float, float, int64_t, int64_t>(w.data().get(),
+                                                   4,
+                                                   ids.data().get(),
+                                                   ids.data().get(),
+                                                   nullptr,
+                                                   /*batch_size=*/0,
+                                                   0,
+                                                   CombineMode::kSum,
+                                                   w2.data().get());
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(ids[i], 7);
+    EXPECT_EQ(ids2[i], 7);
+    EXPECT_EQ(ids3[i], 7);
+    EXPECT_EQ(w2[i], 1.f);
+  }
+  for (float g : grad) EXPECT_EQ(g, 0.f);
+}
+
+TEST(EmbeddingBackward, Fp16SumsInFp32) {
+  // 2048 + 127 * 1 for one row: an fp16 running sum stalls at 2048.
+  const int nnz = 128, width = 8;
+  thrust::universal_vector<__half> grad_y(nnz * width, __float2half(1.f));
+  for (int j = 0; j < width; ++j) grad_y[j] = __float2half(2048.f);
+  thrust::universal_vector<int64_t> rows(nnz, 0), samples(nnz), inv(nnz);
+  thrust::sequence(samples.begin(), samples.end());
+  thrust::universal_vector<__half> grad(width);
+  EmbeddingBackward<__half, int64_t>(grad_y.data().get(),
+                                     width,
+                                     1,
+                                     nnz,
+                                     rows.data().get(),
+                                     samples.data().get(),
+                                     nullptr,
+                                     nullptr,
+                                     false,
+                                     grad.data().get(),
+                                     inv.data().get());
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int j = 0; j < width; ++j) EXPECT_NEAR(__half2float(grad[j]), 2175, 1);
+}
+
 }  // namespace cuembed

@@ -46,11 +46,13 @@ void ExtractRowIdsFromFixed(const int batch_size,
                             const int num_hots,
                             IndexT* row_ids,
                             const cudaStream_t stream = 0) {
-  const int nnz = batch_size * num_hots;
+  const int64_t nnz = static_cast<int64_t>(batch_size) * num_hots;
+  CUEMBED_ASSERT(nnz <= std::numeric_limits<int>::max());
+  if (nnz == 0) return;  // nothing to launch
   const int nthreads = DEFAULT_THREADS_PER_CTA;
   ExtractSequenceKernel<IndexT>
       <<<(nnz + nthreads - 1) / nthreads, nthreads, 0, stream>>>(
-          nnz, num_hots, row_ids);
+          static_cast<int>(nnz), num_hots, row_ids);
 }
 
 /*!
@@ -139,10 +141,13 @@ template <typename IndexT>
 void ExtractRowIdsForConcat(const int nnz,
                             IndexT* row_ids,
                             const cudaStream_t stream = 0) {
+  if (nnz == 0) return;  // nothing to launch
   const int nthreads = DEFAULT_THREADS_PER_CTA;
   ExtractSequenceKernel<IndexT>
-      <<<(nnz + nthreads - 1) / nthreads, nthreads, 0, stream>>>(
-          nnz, 1, row_ids);
+      <<<(static_cast<int64_t>(nnz) + nthreads - 1) / nthreads,
+         nthreads,
+         0,
+         stream>>>(nnz, 1, row_ids);
 }
 
 /*!
@@ -209,7 +214,7 @@ void TransposeWeighted(const IndexT* rows,
                        size_t* lwork,
                        const cudaStream_t stream = 0,
                        const int end_bit = sizeof(IndexT) * 8) {
-  size_t buffer_bytes = 2 * nnz * sizeof(WeightTuple<IndexT, WeightT>);
+  size_t buffer_bytes = 2 * size_t(nnz) * sizeof(WeightTuple<IndexT, WeightT>);
 
   WeightTuple<IndexT, WeightT>* vals_in =
       reinterpret_cast<WeightTuple<IndexT, WeightT>*>(work);
@@ -237,11 +242,14 @@ void TransposeWeighted(const IndexT* rows,
   }
 
   assert(*lwork >= required_workspace);
+  if (nnz == 0) return;  // nothing to sort
 
   const int nthreads = DEFAULT_THREADS_PER_CTA;
   PackToTuple<IndexT, WeightT>
-      <<<(nnz + nthreads - 1) / nthreads, nthreads, 0, stream>>>(
-          rows, weights, nnz, vals_in);
+      <<<(static_cast<int64_t>(nnz) + nthreads - 1) / nthreads,
+         nthreads,
+         0,
+         stream>>>(rows, weights, nnz, vals_in);
 
   void* sort_workspace = reinterpret_cast<void*>(vals_out + nnz);
   cub::DeviceRadixSort::SortPairs(static_cast<void*>(sort_workspace),
@@ -256,8 +264,10 @@ void TransposeWeighted(const IndexT* rows,
                                   stream);
 
   ExtractFromTuple<IndexT, WeightT>
-      <<<(nnz + nthreads - 1) / nthreads, nthreads, 0, stream>>>(
-          vals_out, nnz, transpose_cols, transpose_weights);
+      <<<(static_cast<int64_t>(nnz) + nthreads - 1) / nthreads,
+         nthreads,
+         0,
+         stream>>>(vals_out, nnz, transpose_cols, transpose_weights);
 }
 
 /**
@@ -375,6 +385,7 @@ void ComputeCompressedGradIndices(const IndexT* indices,
   }
 
   assert(*lwork >= required_workspace);
+  if (nnz == 0) return;  // nothing to remap
 
   cub::DeviceAdjacentDifference::SubtractLeftCopy(reinterpret_cast<void*>(work),
                                                   ad_storage_bytes,

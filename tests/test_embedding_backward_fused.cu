@@ -1087,7 +1087,8 @@ __global__ void FillSortedLookups(int32_t* rows,
 TEST(FusedSgdLargeNnz, IntMaxLookups) {
   constexpr int kDim = 8, kSeg = 1000, kGradRows = 4;
   constexpr int kNnz = std::numeric_limits<int>::max();
-  const int num_rows = static_cast<int>((int64_t{kNnz} + kSeg - 1) / kSeg);
+  const int num_rows =
+      static_cast<int>((static_cast<int64_t>(kNnz) + kSeg - 1) / kSeg);
   size_t free_bytes = 0, total = 0;
   CHECK_CUDA(cudaMemGetInfo(&free_bytes, &total));
   const size_t index_bytes = static_cast<size_t>(kNnz) * sizeof(int32_t);

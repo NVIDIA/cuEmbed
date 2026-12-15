@@ -36,7 +36,7 @@ def cuembed_backward(ctx, out_grad):
   nnz = idx.size(0)
 
   # Assuming equivalent of nn.EmbeddingBag's `include_last_offset=True`
-  sample_ids = cuembed_extract_row_ids_from_csr(offsets[:-1], nnz)
+  sample_ids = cuembed_extract_row_ids_from_csr(offsets, nnz)
   transpose_indices, transpose_sample_ids, transpose_weights = \
     cuembed_transpose(sample_ids, idx, weights)
 
@@ -64,10 +64,15 @@ class _CuEmbEmbedding(torch.autograd.Function):
 def embedding_bag(params, idx, offsets, weights=None):
   """F.embedding_bag(params, idx, offsets, mode="sum", include_last_offset=True,
   per_sample_weights=weights) on cuEmbed's kernels."""
-  if not torch.is_grad_enabled() or not params.requires_grad:
+  if not torch.is_grad_enabled():
+    return cuembed_forward(params, idx, offsets, weights)
+  if weights is not None and weights.requires_grad:
+    raise ValueError("no gradient for per-sample weights")
+  if not params.requires_grad:
     return cuembed_forward(params, idx, offsets, weights)
   # The unfused backward is fp32 only; train fp16/bf16 with FusedEmbeddingBag.
-  assert params.dtype == torch.float32, "autograd path needs fp32 params"
+  if params.dtype != torch.float32:
+    raise ValueError("autograd path needs fp32 params")
   return _CuEmbEmbedding.apply(params, idx, offsets, weights)
 
 cuemb_embedding = embedding_bag  # old name

@@ -80,8 +80,8 @@ template <typename IndexT>
 __global__ void ExtractSequenceKernel(const int nnz,
                                       const int int_div,
                                       IndexT* row_ids) {
-  const int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid < nnz) {
+  const uint32_t tid = threadIdx.x + blockIdx.x * blockDim.x;
+  if (tid < static_cast<uint32_t>(nnz)) {
     row_ids[tid] = static_cast<IndexT>(tid / int_div);
   }
 }
@@ -97,8 +97,8 @@ __global__ void PackToTuple(const IndexT* __restrict__ indices,
                             const WeightT* __restrict__ weights,
                             const int nnz,
                             WeightTuple<IndexT, WeightT>* __restrict__ vals) {
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid < nnz) {
+  const uint32_t tid = threadIdx.x + blockIdx.x * blockDim.x;
+  if (tid < static_cast<uint32_t>(nnz)) {
     WeightTuple<IndexT, WeightT> t;
     t.idx = indices[tid];
     t.weight = weights[tid];
@@ -112,8 +112,8 @@ __global__ void ExtractFromTuple(
     const int nnz,
     IndexT* __restrict__ indices,
     WeightT* __restrict__ weights) {
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid < nnz) {
+  const uint32_t tid = threadIdx.x + blockIdx.x * blockDim.x;
+  if (tid < static_cast<uint32_t>(nnz)) {
     indices[tid] = vals[tid].idx;
     weights[tid] = vals[tid].weight;
   }

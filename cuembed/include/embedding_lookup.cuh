@@ -160,7 +160,7 @@ namespace cuembed {
 template <typename ElemT>
 std::tuple<int, int> DivideRowIntoVectors(const int embed_width) {
   const size_t bytes_per_row = embed_width * sizeof(ElemT);
-  CUEMBED_ASSERT(bytes_per_row % 4 == 0);
+  CUEMBED_ASSERT(embed_width > 0 && bytes_per_row % 4 == 0);
 
   // Targeting LDG.E.128 for each load instruction.
   // Thus requiring each load to be 16 bytes.
@@ -271,6 +271,7 @@ void EmbeddingForward(const InputT* params,
   auto [element_per_load, threads_per_sample, samples_per_cta] =
       GetKernelLaunchParams<ElemT, IndexT>(
           embed_width, num_hots, weights != nullptr);
+  if (batch_size == 0) return;  // nothing to launch
   const int64_t num_ctas =
       (static_cast<int64_t>(batch_size) + samples_per_cta - 1) /
       samples_per_cta;
@@ -616,31 +617,35 @@ void EmbeddingBackward(const GradT* grad_y,
                                          : transpose_indices;
 
   // Write mapping from sparse to dense indices
-  if (transpose_remapped_indices) {
+  if (transpose_remapped_indices && nnz > 0) {
     const int nthreads = DEFAULT_THREADS_PER_CTA;
     CompactSparseIndicesKernel<IndexT>
-        <<<(nnz + nthreads - 1) / nthreads, nthreads, 0, stream>>>(
-            transpose_indices,
-            transpose_remapped_indices,
-            inverse_mapping,
-            nnz);
+        <<<(static_cast<int64_t>(nnz) + nthreads - 1) / nthreads,
+           nthreads,
+           0,
+           stream>>>(transpose_indices,
+                     transpose_remapped_indices,
+                     inverse_mapping,
+                     nnz);
   }
 
   // Initialize gradient to zero
   if (!skip_grad_init) {
-    cudaMemsetAsync(
-        grad_embedding,
-        0,
-        (int64_t)num_grad_embedding_rows * (int64_t)embed_width * sizeof(GradT),
-        stream);
+    cudaMemsetAsync(grad_embedding,
+                    0,
+                    static_cast<int64_t>(num_grad_embedding_rows) *
+                        static_cast<int64_t>(embed_width) * sizeof(GradT),
+                    stream);
   }
+  if (nnz == 0) return;  // nothing to accumulate
 
   auto [element_per_load, nz_blocks_per_cta, nz_block_size, smem_per_nz_block] =
       GetGradKernelLaunchParams<GradT, IndexT, WeightT>(embed_width, nnz);
 
   // Execute COO backward kernel
   const int nz_per_cta = nz_block_size * nz_blocks_per_cta;
-  dim3 launch_grid((nnz + nz_per_cta - 1) / nz_per_cta, 1, 1);
+  dim3 launch_grid(
+      (static_cast<int64_t>(nnz) + nz_per_cta - 1) / nz_per_cta, 1, 1);
   dim3 launch_block(embed_width / element_per_load, nz_blocks_per_cta, 1);
   size_t smem_size = nz_blocks_per_cta * smem_per_nz_block;
 
