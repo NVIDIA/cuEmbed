@@ -358,8 +358,8 @@ __global__ void CompactSparseIndicesKernel(const IndexT* indices,
                                            const IndexT* remapped_indices,
                                            IndexT* compacted_indices,
                                            const int nnz) {
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid >= nnz) return;
+  const uint32_t tid = threadIdx.x + blockIdx.x * blockDim.x;
+  if (tid >= static_cast<uint32_t>(nnz)) return;
 
   // If you're the first occurance, then write
   if ((tid == 0) || (indices[tid - 1] != indices[tid])) {

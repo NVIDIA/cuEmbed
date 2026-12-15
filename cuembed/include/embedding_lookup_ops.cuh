@@ -597,9 +597,12 @@ class GradIndexLoader {
         reinterpret_cast<bool*>(&sh_transpose_weights[nz_block_size]);
     should_atomic = reinterpret_cast<bool*>(&should_write[nz_block_size]);
 
-    const int nz_start =
-        ((blockIdx.x * blockDim.y) + threadIdx.y) * nz_block_size;
-    block_nnz = max(0, min(nz_start + nz_block_size, nnz) - nz_start);
+    const int64_t nz_start =
+        (static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y) *
+        nz_block_size;
+    block_nnz = static_cast<int>(max(
+        int64_t{0},
+        min(nz_start + nz_block_size, static_cast<int64_t>(nnz)) - nz_start));
     for (int i = threadIdx.x; i < block_nnz; i += blockDim.x) {
       sh_transpose_indices[i] = transpose_indices[nz_start + i];
       sh_transpose_sample_ids[i] = transpose_sample_ids[nz_start + i];
@@ -685,12 +688,16 @@ class GradAddresser {
   int embed_width_;
 };
 
+// Sums gradient rows in fp32 (AccVecT) and converts once on write/atomic.
 template <typename GradT, typename GradVecT, typename WeightT>
 class GradCombiner {
  public:
   using GradType = GradT;
   using GradVecType = GradVecT;
   using WeightType = WeightT;
+  using AccVecT = typename VecTypeHelper<GradT,
+                                         sizeof(GradVecT) / sizeof(GradT),
+                                         false>::ReduceType;
   __device__ __host__ GradCombiner() {
     memset(&accumulator, 0, sizeof(accumulator));
   }
@@ -698,33 +705,33 @@ class GradCombiner {
   __device__ __host__ __forceinline__ void Gather(const GradVecT* input,
                                                   WeightT weight) {
     GradVecT tmp_vec = *input;
-    accumulator += tmp_vec * weight;
+    accumulator += VecCast<AccVecT, GradVecT>(tmp_vec) * weight;
   }
 
   __device__ __host__ __forceinline__ void Gather(const GradVecT* input) {
     GradVecT tmp_vec = *input;
-    accumulator += tmp_vec;
+    accumulator += VecCast<AccVecT, GradVecT>(tmp_vec);
   }
 
   __device__ __host__ __forceinline__ void WriteOrAtomic(GradVecT* output,
                                                          bool write_flag,
                                                          bool atomic_flag) {
     if (write_flag) {
-      *output = accumulator;
+      *output = VecCast<GradVecT, AccVecT>(accumulator);
       memset(&accumulator, 0, sizeof(accumulator));
     }
     if (atomic_flag) {
 #ifdef FOR_HOST_TEST
-      *output += accumulator;
+      *output += VecCast<GradVecT, AccVecT>(accumulator);
 #else
-      VecAtomicAdd(output, accumulator);
+      VecAtomicAdd(output, VecCast<GradVecT, AccVecT>(accumulator));
 #endif
       memset(&accumulator, 0, sizeof(accumulator));
     }
   }
 
  private:
-  GradVecT accumulator;
+  AccVecT accumulator;
 };
 
 }  // namespace cuembed

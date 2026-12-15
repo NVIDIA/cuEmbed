@@ -1,11 +1,13 @@
 // Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 #include <torch/library.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string>
@@ -17,6 +19,147 @@
 
 // PyTorch op implementations; registered as cuembed_pyt::cuembed_* below.
 namespace cuembed_torch {
+
+// The kernels use vector loads of up to 16 bytes.
+void CheckAligned(const torch::Tensor& t, const char* name) {
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
+              name,
+              " must be 16-byte aligned");
+}
+
+// The kernels read a row with up to 1024 threads of 4-, 8- or 16-byte loads.
+void CheckParams(const torch::Tensor& t, const char* name = "params") {
+  TORCH_CHECK(t.dim() == 2 && t.is_contiguous(), name, " must be 2-D");
+  const int64_t bytes = t.size(1) * t.element_size();
+  const int64_t load = (bytes % 16 == 0 && bytes > 64) ? 16 : bytes % 8 ? 4 : 8;
+  TORCH_CHECK(bytes > 0 && bytes % 4 == 0 && bytes / load <= 1024,
+              "unsupported embedding width ",
+              t.size(1));
+  CheckAligned(t, name);
+}
+
+// Checks of id and offset values cost extra GPU work, so they are off unless
+// CUEMBED_CHECK_INPUTS=1. Without them, bad ids or offsets read or write out of
+// bounds. They do not sync: a failed check is a device-side assert, reported at
+// a later CUDA call, after which the CUDA context is unusable.
+bool CheckValues() {
+  static const bool on = [] {
+    const char* v = std::getenv("CUEMBED_CHECK_INPUTS");
+    return v != nullptr && std::string(v) == "1";
+  }();
+  return on;
+}
+
+// One warp per bag: checks the bag's offsets and that its ids are below its
+// table's rows (table b / batch with table_row_offsets, else rows); no id
+// check if indices is null. Thread 0 also checks the ends of offsets and
+// table_row_offsets. Sets *bad on failure.
+__global__ void CheckCsrKernel(const int64_t* indices,
+                               const int64_t* offsets,
+                               const int64_t nnz,
+                               const int64_t num_bags,
+                               const int64_t rows,
+                               const int64_t* table_row_offsets,
+                               const int64_t num_tables,
+                               const int64_t batch,
+                               int* bad) {
+  const int64_t bag =
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+  const int lane = threadIdx.x % 32;
+  const int64_t* tro = table_row_offsets;
+  if (bag == 0 && lane == 0) {
+    bool b = offsets[0] != 0 || offsets[num_bags] != nnz;
+    if (tro != nullptr) {
+      b = b || tro[0] != 0 || tro[num_tables] != rows;
+      for (int64_t t = 0; t < num_tables; ++t) b = b || tro[t + 1] < tro[t];
+    }
+    if (b) *bad = 1;
+  }
+  if (bag >= num_bags) return;
+  const int64_t start = offsets[bag];
+  const int64_t end = offsets[bag + 1];
+  if (start < 0 || start > end || end > nnz) {
+    if (lane == 0) *bad = 1;
+    return;
+  }
+  if (indices == nullptr) return;
+  const int64_t limit =
+      tro != nullptr ? tro[bag / batch + 1] - tro[bag / batch] : rows;
+  for (int64_t i = start + lane; i < end; i += 32) {
+    const int64_t id = indices[i];
+    if (id < 0 || id >= limit) {
+      *bad = 1;
+      return;
+    }
+  }
+}
+
+// Sets *bad unless every a[i] is in [0, a_end) and b[i] in [0, b_end).
+__global__ void CheckRangesKernel(const int64_t* a,
+                                  const int64_t a_end,
+                                  const int64_t* b,
+                                  const int64_t b_end,
+                                  const int64_t n,
+                                  int* bad) {
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < n;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    if (a[i] < 0 || a[i] >= a_end || b[i] < 0 || b[i] >= b_end) {
+      *bad = 1;
+      return;
+    }
+  }
+}
+
+// Launches CheckCsrKernel; indices may be null (offsets only).
+void LaunchCheckCsr(const int64_t* indices,
+                    const int64_t nnz,
+                    const torch::Tensor& offsets,
+                    const int64_t rows,
+                    const torch::Tensor& tro,
+                    const char* msg) {
+  const int64_t num_bags = offsets.numel() - 1;
+  const int64_t num_tables = tro.defined() ? tro.numel() - 1 : 1;
+  auto bad = torch::zeros({1}, offsets.options().dtype(torch::kInt));
+  constexpr int kThreads = 256;
+  const int64_t blocks =
+      std::max<int64_t>(1, (num_bags * 32 + kThreads - 1) / kThreads);
+  CheckCsrKernel<<<blocks, kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      indices,
+      offsets.data_ptr<int64_t>(),
+      nnz,
+      num_bags,
+      rows,
+      tro.defined() ? tro.data_ptr<int64_t>() : nullptr,
+      num_tables,
+      num_bags / num_tables,
+      bad.data_ptr<int>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  at::_assert_async(bad.eq(0), msg);
+}
+
+// Bad offsets or ids make the kernels read or write out of bounds.
+// With table_row_offsets, bag b is in table b / batch and its ids are local.
+// Call under a guard for the inputs' device.
+void CheckCsr(const torch::Tensor& indices,
+              const torch::Tensor& offsets,
+              const int64_t rows,
+              const torch::Tensor& table_row_offsets = {}) {
+  TORCH_CHECK(indices.dim() == 1 && offsets.dim() == 1 && offsets.numel() >= 1,
+              "indices and offsets must be 1-D");
+  const auto& tro = table_row_offsets;
+  TORCH_CHECK(!tro.defined() || tro.numel() >= 2,
+              "table_row_offsets needs at least one table");
+  if (!CheckValues()) return;
+  LaunchCheckCsr(indices.data_ptr<int64_t>(),
+                 indices.numel(),
+                 offsets,
+                 rows,
+                 tro,
+                 "offsets must start at 0, never decrease and end at nnz; ids "
+                 "must be in range (table_row_offsets: start at 0, end at "
+                 "rows)");
+}
 
 // T is float, __half or __nv_bfloat16; output and per-sample weights have the
 // params dtype; sums accumulate in fp32.
@@ -46,15 +189,20 @@ torch::Tensor EmbeddingForward(const torch::Tensor params,
                                const torch::Tensor offsets,
                                const torch::Tensor weights,
                                const std::string mode) {
-  AT_ASSERT(indices.is_cuda());
-  AT_ASSERT(offsets.is_cuda());
-  AT_ASSERT(params.is_cuda());
-  if (weights.defined()) {
-    AT_ASSERT(weights.scalar_type() == params.scalar_type());
+  TORCH_CHECK(params.is_cuda());
+  for (const auto& t : {indices, offsets, weights}) {
+    TORCH_CHECK(!t.defined() || t.device() == params.device(),
+                "inputs must be on params' device");
   }
-  AT_ASSERT(indices.scalar_type() == torch::ScalarType::Long);
-  AT_ASSERT(offsets.scalar_type() == torch::ScalarType::Long);
-  AT_ASSERT(mode == "sum");
+  if (weights.defined()) {
+    TORCH_CHECK(weights.scalar_type() == params.scalar_type() &&
+                    weights.dim() == 1 && weights.numel() == indices.numel(),
+                "weights must match params dtype and indices length");
+  }
+  TORCH_CHECK(indices.scalar_type() == torch::ScalarType::Long);
+  TORCH_CHECK(offsets.scalar_type() == torch::ScalarType::Long);
+  TORCH_CHECK(mode == "sum");
+  const c10::cuda::CUDAGuard device_guard(params.device());
 
   int embed_width = params.size(1);
   int batch_size = offsets.numel() - 1;
@@ -64,6 +212,8 @@ torch::Tensor EmbeddingForward(const torch::Tensor params,
   auto indices_c = indices.contiguous();
   auto offsets_c = offsets.contiguous();
   auto weights_c = weights.defined() ? weights.contiguous() : weights;
+  CheckParams(params_c);
+  CheckCsr(indices_c, offsets_c, params.size(0));
   switch (params.scalar_type()) {
     case torch::kFloat:
       Forward<float>(params_c, indices_c, offsets_c, weights_c, outputs);
@@ -131,6 +281,8 @@ torch::Tensor EmbeddingForwardMultiTable(
   auto indices_c = indices.contiguous();
   auto offsets_c = offsets.contiguous();
   auto tro_c = table_row_offsets.contiguous();
+  CheckParams(params_c);
+  CheckCsr(indices_c, offsets_c, params.size(0), tro_c);
   switch (params.scalar_type()) {
     case torch::kFloat:
       ForwardMultiTable<float>(params_c, indices_c, offsets_c, tro_c, outputs);
@@ -148,15 +300,25 @@ torch::Tensor EmbeddingForwardMultiTable(
   return outputs;
 }
 
+// offsets: all batch + 1 CSR offsets.
 torch::Tensor ExtractRowIdsFromCsr(const torch::Tensor offsets,
                                    const int64_t nnz) {
-  AT_ASSERT(offsets.is_cuda());
-  AT_ASSERT(offsets.scalar_type() == torch::ScalarType::Long);
+  TORCH_CHECK(offsets.is_cuda() && offsets.dim() == 1 && offsets.numel() >= 1);
+  TORCH_CHECK(offsets.scalar_type() == torch::ScalarType::Long);
+  const c10::cuda::CUDAGuard device_guard(offsets.device());
   using IndexType = int64_t;
 
-  int batch_size = offsets.size(0);
+  int batch_size = offsets.size(0) - 1;
   auto row_ids = torch::empty(nnz, offsets.options());
   auto offsets_c = offsets.contiguous();
+  if (CheckValues()) {
+    LaunchCheckCsr(nullptr,
+                   nnz,
+                   offsets_c,
+                   0,
+                   {},
+                   "offsets must start at 0, never decrease and end at nnz");
+  }
   cuembed::ExtractRowIdsFromCSR(offsets_c.data_ptr<IndexType>(),
                                 batch_size,
                                 row_ids.mutable_data_ptr<IndexType>(),
@@ -168,13 +330,21 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> Transpose(
     const torch::Tensor rows,
     const torch::Tensor cols,
     const torch::Tensor weights) {
-  AT_ASSERT(rows.is_cuda());
-  AT_ASSERT(cols.is_cuda());
-  AT_ASSERT(rows.scalar_type() == torch::ScalarType::Long);
-  AT_ASSERT(cols.scalar_type() == torch::ScalarType::Long);
-  if (weights.defined()) {
-    AT_ASSERT(weights.scalar_type() == torch::ScalarType::Float);
+  TORCH_CHECK(rows.is_cuda());
+  TORCH_CHECK(cols.is_cuda());
+  TORCH_CHECK(rows.scalar_type() == torch::ScalarType::Long);
+  TORCH_CHECK(cols.scalar_type() == torch::ScalarType::Long);
+  TORCH_CHECK(rows.dim() == 1 && cols.sizes() == rows.sizes(),
+              "rows and cols must be 1-D of one length");
+  for (const auto& t : {cols, weights}) {
+    TORCH_CHECK(!t.defined() || t.device() == rows.device(),
+                "inputs must be on rows' device");
   }
+  if (weights.defined()) {
+    TORCH_CHECK(weights.scalar_type() == torch::ScalarType::Float &&
+                weights.sizes() == rows.sizes());
+  }
+  const c10::cuda::CUDAGuard device_guard(rows.device());
 
   int nnz = rows.size(0);
   using IndexType = int64_t;
@@ -221,13 +391,24 @@ torch::Tensor EmbeddingBackward(const torch::Tensor y_grad,
                                 const torch::Tensor transpose_indices,
                                 const torch::Tensor transpose_sample_ids,
                                 const torch::Tensor transpose_weights) {
-  AT_ASSERT(transpose_indices.is_cuda());
-  AT_ASSERT(transpose_sample_ids.is_cuda());
-  AT_ASSERT(y_grad.is_cuda());
+  TORCH_CHECK(transpose_indices.is_cuda());
+  TORCH_CHECK(transpose_sample_ids.is_cuda());
+  TORCH_CHECK(y_grad.is_cuda());
 
-  AT_ASSERT(transpose_indices.scalar_type() == torch::ScalarType::Long);
-  AT_ASSERT(transpose_sample_ids.scalar_type() == torch::ScalarType::Long);
-  AT_ASSERT(y_grad.scalar_type() == torch::ScalarType::Float);
+  TORCH_CHECK(transpose_indices.scalar_type() == torch::ScalarType::Long);
+  TORCH_CHECK(transpose_sample_ids.scalar_type() == torch::ScalarType::Long);
+  TORCH_CHECK(y_grad.scalar_type() == torch::ScalarType::Float);
+  TORCH_CHECK(y_grad.dim() == 2 && transpose_indices.dim() == 1 &&
+                  transpose_sample_ids.sizes() == transpose_indices.sizes() &&
+                  (!transpose_weights.defined() ||
+                   transpose_weights.sizes() == transpose_indices.sizes()),
+              "y_grad must be 2-D; ids, sample ids and weights one length");
+  for (const auto& t :
+       {transpose_indices, transpose_sample_ids, transpose_weights}) {
+    TORCH_CHECK(!t.defined() || t.device() == y_grad.device(),
+                "inputs must be on y_grad's device");
+  }
+  const c10::cuda::CUDAGuard device_guard(y_grad.device());
   using IndexType = int64_t;
 
   // Allocate grad_embedding
@@ -237,11 +418,31 @@ torch::Tensor EmbeddingBackward(const torch::Tensor y_grad,
       torch::zeros(num_categories * embed_width, y_grad.options());
 
   auto y_grad_c = y_grad.contiguous();
+  CheckParams(y_grad_c, "y_grad");
   auto transpose_indices_c = transpose_indices.contiguous();
   auto transpose_sample_ids_c = transpose_sample_ids.contiguous();
   auto transpose_weights_c = transpose_weights.defined()
                                  ? transpose_weights.contiguous()
                                  : transpose_weights;
+  if (CheckValues() && nnz > 0) {
+    auto bad = torch::zeros({1}, y_grad.options().dtype(torch::kInt));
+    constexpr int kThreads = 256;
+    const int64_t blocks =
+        std::min<int64_t>((static_cast<int64_t>(nnz) + kThreads - 1) / kThreads,
+                          int64_t{1} << 16);
+    CheckRangesKernel<<<blocks,
+                        kThreads,
+                        0,
+                        at::cuda::getCurrentCUDAStream()>>>(
+        transpose_indices_c.data_ptr<IndexType>(),
+        num_categories,
+        transpose_sample_ids_c.data_ptr<IndexType>(),
+        y_grad.size(0),
+        nnz,
+        bad.data_ptr<int>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    at::_assert_async(bad.eq(0), "ids or sample ids out of range");
+  }
 
   // Call backward
   cuembed::EmbeddingBackward<float, IndexType>(
@@ -408,12 +609,13 @@ void FusedBackwardOptimizer(
   auto indices_c = indices.contiguous();
   auto offsets_c = offsets.contiguous();
   auto opts = indices.options();
-  // Bad offsets or ids would make the kernels below write out of bounds.
-  TORCH_CHECK(
-      offsets.numel() >= 1 && ((offsets_c[0] == 0) & (offsets_c[-1] == nnz) &
-                               (offsets_c.diff() >= 0).all())
-                                  .item<bool>(),
-      "offsets must start at 0, never decrease and end at nnz");
+  CheckAligned(weight, "weight");
+  CheckAligned(grad_c, "grad");
+  for (const auto& s : states) CheckAligned(s, "state");
+  CheckCsr(indices_c,
+           offsets_c,
+           weight.size(0),
+           multi_table ? table_row_offsets->contiguous() : torch::Tensor());
 
   // grad row and weight row of each lookup, then sort lookups by weight row.
   // Single table: the grad row is the bag id and the weight row the index.
@@ -436,9 +638,6 @@ void FusedBackwardOptimizer(
                                   grad_rows.mutable_data_ptr<IndexT>(),
                                   stream);
   }
-  TORCH_CHECK(
-      ((weight_rows >= 0) & (weight_rows < weight.size(0))).all().item<bool>(),
-      "ids out of range");
   auto t_rows = torch::empty(nnz, opts);
   auto t_cols = torch::empty(nnz, opts);
   auto remapped = torch::empty(nnz, opts);

@@ -344,9 +344,11 @@ class OperationsTest
   }
 
   void RunGradCombinerTest_() {
-    GradCombiner<ElemT, LoadVecT, ElemT> grad_combiner;
+    using CombinerT = GradCombiner<ElemT, LoadVecT, ElemT>;
+    using AccVecT = typename CombinerT::AccVecT;
+    CombinerT grad_combiner;
 
-    LoadVecT reference = GetZeroVec<LoadVecT>();
+    AccVecT reference = GetZeroVec<AccVecT>();
     LoadVecT output = GetZeroVec<LoadVecT>();
     unsigned int seed = 0;
     for (int i = 0; i < options_.hotness(); i++) {
@@ -357,15 +359,16 @@ class OperationsTest
       float weight =
           static_cast<float>(rand_r(&seed)) / static_cast<float>(RAND_MAX);
       grad_combiner.Gather(loading_address, weight);
-      reference += (*loading_address) * weight;
+      reference += VecCast<AccVecT, LoadVecT>(*loading_address) *
+                   static_cast<ElemT>(weight);
 
       // Sum combiner does not output for concat.
       bool should_write = ((rand_r(&seed) % 10) == 0);
       bool should_atomic = !should_write && ((rand_r(&seed) % 10) == 0);
       grad_combiner.WriteOrAtomic(&output, should_write, should_atomic);
       if (should_write || should_atomic) {
-        EXPECT_TRUE(Equal(output, reference));
-        reference = GetZeroVec<LoadVecT>();
+        EXPECT_TRUE(Equal(output, VecCast<LoadVecT, AccVecT>(reference)));
+        reference = GetZeroVec<AccVecT>();
         output = GetZeroVec<LoadVecT>();
       }
     }

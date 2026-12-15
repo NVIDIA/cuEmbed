@@ -2,10 +2,13 @@
 # a lazy Adam reference with eps inside the sqrt), step by step.
 # Each step both sides start from the same weights; the fused result must be
 # the fp32 reference rounded to the weight dtype, to within one ulp.
+import os
+import subprocess
 import sys
 
 import torch
 import torch.nn.functional as F
+os.environ["CUEMBED_CHECK_INPUTS"] = "1"  # test the id/offset checks
 from cuembed_pyt import FusedEmbeddingBag, FusedEmbeddingBagCollection
 
 torch.manual_seed(0)
@@ -123,10 +126,23 @@ def raises(exc, fn):
   return False
 
 
+def asserts(code):
+  """True if code hits a device-side assert. Runs in a child process: the
+  assert leaves the CUDA context unusable."""
+  r = subprocess.run(
+      [sys.executable, "-c",
+       "import torch\nfrom cuembed_pyt import *\n" + code +
+       "\ntorch.cuda.synchronize()"],
+      env=dict(os.environ, CUEMBED_CHECK_INPUTS="1"),
+      capture_output=True, text=True)
+  return r.returncode != 0 and "device-side assert" in r.stderr
+
+
 def check_errors():
   """Bad inputs must raise, not crash: inputs on another device than the
-  weight, and widths the fused kernel does not support. A new table must
-  start initialized, not with torch.empty garbage."""
+  weight, and widths the fused kernel does not support. Bad id/offset values
+  must assert on the device. A new table must start initialized, not with
+  torch.empty garbage."""
   table = FusedEmbeddingBag(100, 8, "sgd")
   w = table.weight.float()
   ok = bool(torch.isfinite(w).all()) and 0.5 < w.std().item() < 2
@@ -134,16 +150,24 @@ def check_errors():
   grad = torch.ones(4, 8, dtype=table.weight.dtype, device="cuda")
   ok &= raises(RuntimeError, lambda: table.apply_grad(grad, idx.cpu(), offsets))
   ok &= raises(RuntimeError, lambda: table.apply_grad(grad, idx, offsets.cpu()))
+  ok &= table.step == 0  # rejected calls must not advance the step
+  # Bad id/offset values (CUEMBED_CHECK_INPUTS=1) assert on the device.
+  step = ("t = FusedEmbeddingBag(100, 8, 'sgd')\n"
+          "o = torch.tensor({1}, device='cuda')\n"
+          "t.apply_grad(torch.ones(o.numel() - 1, 8, dtype=t.weight.dtype, "
+          "device='cuda'), torch.tensor({0}, device='cuda'), o)")
+  ok &= not asserts(step.format([5], [0, 1]))  # valid input passes
   for bad_idx, bad_off in (([5], [0, 2]), ([5, 6], [0, -1, 2]),
                            ([5, 6], [0, 2, 1, 2]), ([100], [0, 1]),
                            ([-1], [0, 1])):
-    i, o = (torch.tensor(x, device="cuda") for x in (bad_idx, bad_off))
-    g = grad[:o.numel() - 1]
-    ok &= raises(RuntimeError, lambda: table.apply_grad(g, i, o))
-  ok &= table.step == 0  # rejected calls must not advance the step
+    ok &= asserts(step.format(bad_idx, bad_off))
   ok &= raises(ValueError, lambda: FusedEmbeddingBag(100, 6))
   table.weight = torch.zeros(100, 6, dtype=table.weight.dtype, device="cuda")
   ok &= raises(RuntimeError, lambda: table.apply_grad(grad[:, :6], idx, offsets))
+  # A table-local id past its table must not reach the next table's rows.
+  ok &= asserts("FusedEmbeddingBagCollection([10, 20], 8)("
+                "torch.tensor([15], device='cuda'), "
+                "torch.tensor([0, 1, 1], device='cuda'))")
   return ok
 
 

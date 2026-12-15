@@ -86,7 +86,8 @@ void EmbeddingBackward(const GradT* grad_y,
 
 - If compressed gradient is desired, then `transpose_remapped_indices` should be provided (i.e. by *ComputeCompressedGradIndices*), `grad_embedding` should be allocated with `num_grad_embedding_rows` rows, which is equal to the number of unique lookup indices (i.e. transpose_remapped_indices.back()+1) in this case, and `inverse_mapping` should be allocated with `num_grad_embedding_rows` elements. 
 
-- The output gradient `grad_embedding` will be initialized to zero prior to the backward lookup operation, unless `skip_grad_init` is set.
+- The output gradient `grad_embedding` will be initialized to zero prior to the backward lookup operation, unless `skip_grad_init` is set. With `skip_grad_init`, gradients are added to what `grad_embedding` already holds, so it must start zeroed (or hold a gradient to add to).
+- Gradients are summed in fp32 and written in the gradient type.
 
 __Parameters__
 - __grad_y__ Pointer to the incoming gradient.

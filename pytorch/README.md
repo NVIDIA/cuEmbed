@@ -20,6 +20,16 @@ cmake --build build -j
 - `FusedEmbeddingBagCollection(table_rows, embedding_dim, ...)`: several tables in one launch, table-local ids,
   output `[batch, num_tables * embedding_dim]`.
 
+## Limitations
+- Id and offset values are not checked by default; out-of-range ids or malformed offsets read or write out of
+  bounds. With `CUEMBED_CHECK_INPUTS=1` they are checked on the GPU without a sync: a bad value triggers a
+  device-side assert, reported at a later CUDA call, after which the CUDA context is unusable.
+- Fused training is not bitwise deterministic: repeated ids are summed with atomics, so results vary in the last bits
+  between runs.
+- A fused table used more than once in one step takes one optimizer step per use, not one step on the summed gradient.
+- `"sparse_adam"` never updates row 0 (row 0 of table 0 in a collection), but unlike `padding_idx=0` the row starts
+  random and is pooled; zero it (`weight[0] = 0`) for `padding_idx` behavior.
+
 ## Tests and examples
 - `ctest --test-dir build` runs [tests/pytorch](../tests/pytorch) (with `BUILD_TESTS=ON`).
 - [examples/pytorch/quickstart.py](../examples/pytorch/quickstart.py): lookup and a fused training step.
