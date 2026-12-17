@@ -369,10 +369,10 @@ void RunFusedKernel(AdamMode mode,
 }
 
 // CPU reference: SGD, w -= lr * (sum of grads for that row).
-template <typename WeightT>
+template <typename WeightT, typename GradT>
 void RunSgdReferenceCpu(
     std::vector<WeightT>& weight,  // NOLINT(runtime/references)
-    const std::vector<WeightT>& grad,
+    const std::vector<GradT>& grad,
     const std::vector<int32_t>& indices,
     int dim,
     float lr) {
@@ -1051,7 +1051,7 @@ TEST(FusedSgdWidthDeathTest, UnsupportedWidthAborts) {
                                                   int32_t>(
                      nullptr,
                      StatePtrs<float, SgdPolicy::kStateCount>{},
-                     nullptr,
+                     static_cast<const __half*>(nullptr),
                      nullptr,
                      nullptr,
                      nullptr,
@@ -1144,5 +1144,100 @@ typedef ::testing::Types<FusedSgdTypeCombo<__half, int32_t>,
                          FusedSgdTypeCombo<__nv_bfloat16, int64_t>>
     FusedSgdTypes;
 INSTANTIATE_TYPED_TEST_SUITE_P(FusedSgd, FusedSgdRefTest, FusedSgdTypes);
+
+// fp32 grad_output with fp16 / bf16 weights (GradOutputT = float): the kernel
+// reads fp32 grads directly, without rounding them to the weight dtype.
+template <typename WeightT>
+std::vector<WeightT> RunFusedSgdFp32Grad(const std::vector<WeightT>& w0,
+                                         const std::vector<float>& grad,
+                                         const std::vector<int32_t>& indices,
+                                         int dim,
+                                         float lr) {
+  using IndexT = int32_t;
+  const int nnz = static_cast<int>(indices.size());
+  thrust::device_vector<WeightT> d_weight(w0.begin(), w0.end());
+  thrust::device_vector<float> d_grad(grad.begin(), grad.end());
+  thrust::device_vector<float> d_border(static_cast<size_t>(nnz) * dim, 0.f);
+  SortedIndices<IndexT> si(indices);
+  EmbeddingBackwardFusedOptimizer<SgdPolicy,
+                                  FastMath,
+                                  ApplyRow0,
+                                  WeightT,
+                                  float,
+                                  IndexT,
+                                  float>(
+      d_weight.data().get(),
+      StatePtrs<float, SgdPolicy::kStateCount>{},
+      d_grad.data().get(),
+      si.t_rows.data().get(),
+      si.t_cols.data().get(),
+      si.remapped.data().get(),
+      d_border.data().get(),
+      nnz,
+      dim,
+      SgdPolicy::make_hyper(lr));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  return std::vector<WeightT>(d_weight.begin(), d_weight.end());
+}
+
+// Random fp32 grads (not representable in the weight dtype) vs the fp32 CPU
+// reference.
+template <typename WeightT>
+void Fp32GradMatchesReference() {
+  const int num_emb = 1000, dim = 64, nnz = 4096;
+  const float lr = 0.05f;
+  std::vector<WeightT> w0, unused_grad;
+  std::vector<float> m, v;
+  std::vector<int32_t> indices;
+  GenerateInputs<WeightT, float>(
+      num_emb, dim, nnz, 7, &w0, &unused_grad, &m, &v, &indices);
+  std::mt19937 rng(11);
+  std::normal_distribution<float> n01(0.f, 1.f);
+  std::vector<float> grad(static_cast<size_t>(nnz) * dim);
+  for (auto& g : grad) g = 0.01f * n01(rng);
+  auto w_ref = w0;
+  RunSgdReferenceCpu(w_ref, grad, indices, dim, lr);
+  ExpectClose(w_ref,
+              RunFusedSgdFp32Grad(w0, grad, indices, dim, lr),
+              kWeightTolerance,
+              "weight");
+}
+
+// Each row gets c + 2^-14 and -c (c in [0.5, 1)): 2^-14 in fp32, but 0 if the
+// grads were rounded to fp16 / bf16 first. Zero weights and lr 1 make the
+// exact result -2^-14, which both dtypes represent.
+template <typename WeightT>
+void Fp32GradKeepsPrecision() {
+  const int num_emb = 300, dim = 64;
+  const float delta = 1.f / 16384.f;
+  std::mt19937 rng(3);
+  std::uniform_real_distribution<float> u(0.5f, 1.f);
+  std::vector<int32_t> indices;
+  std::vector<float> grad;
+  for (int r = 0; r < num_emb; ++r) {
+    indices.insert(indices.end(), {r, r});
+    std::vector<float> c(dim);
+    for (auto& x : c) x = ToFloat(FromFloat<WeightT>(u(rng)));
+    for (float x : c) {
+      // Rounded to the weight dtype, c + 2^-14 is c: the pair would sum to 0.
+      ASSERT_EQ(ToFloat(FromFloat<WeightT>(x + delta)), x);
+      grad.push_back(x + delta);
+    }
+    for (float x : c) grad.push_back(-x);
+  }
+  const std::vector<WeightT> w0(static_cast<size_t>(num_emb) * dim,
+                                FromFloat<WeightT>(0.f));
+  const auto w = RunFusedSgdFp32Grad(w0, grad, indices, dim, 1.f);
+  for (size_t i = 0; i < w.size(); ++i) {
+    ASSERT_EQ(ToFloat(w[i]), -delta) << "element " << i;
+  }
+}
+
+TEST(FusedSgdFp32Grad, Half) { Fp32GradMatchesReference<__half>(); }
+TEST(FusedSgdFp32Grad, Bf16) { Fp32GradMatchesReference<__nv_bfloat16>(); }
+TEST(FusedSgdFp32Grad, HalfKeepsPrecision) { Fp32GradKeepsPrecision<__half>(); }
+TEST(FusedSgdFp32Grad, Bf16KeepsPrecision) {
+  Fp32GradKeepsPrecision<__nv_bfloat16>();
+}
 
 }  // namespace cuembed

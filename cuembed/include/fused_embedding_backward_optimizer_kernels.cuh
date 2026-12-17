@@ -51,11 +51,12 @@ template <int kSliceSize,
           typename Optimizer,
           typename PaddingPolicy,
           typename GradT,
-          typename StateT>
+          typename StateT,
+          typename GradOutputT = GradT>
 __launch_bounds__(256, Optimizer::kMinBlocksPerSm) __global__
     void fused_reduce_step(GradT* __restrict__ weights,
                            StatePtrs<StateT, Optimizer::K> states,
-                           const GradT* __restrict__ grad_output,
+                           const GradOutputT* __restrict__ grad_output,
                            const IndexT* __restrict__ t_rows,
                            const IndexT* __restrict__ t_cols,
                            const IndexT* __restrict__ remapped,
@@ -92,7 +93,7 @@ __launch_bounds__(256, Optimizer::kMinBlocksPerSm) __global__
 
     const int64_t g_off =
         static_cast<int64_t>(col_i) * static_cast<int64_t>(embed_width) + base;
-    Acc8AddVec8<GradT>(acc, grad_output + g_off);
+    Acc8AddVec8<GradOutputT>(acc, grad_output + g_off);
 
     const bool is_last_in_slice = (i == slc_end - 1);
     const bool natural_row_change =

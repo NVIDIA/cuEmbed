@@ -25,8 +25,9 @@ cuembed_embedding_forward_multi_table = (
     torch.ops.cuembed_pyt.cuembed_embedding_forward_multi_table
 )
 
-def cuembed_forward(params, idx, offsets, weights):
-  return cuembed_embedding_forward(params, idx, offsets, weights, mode="sum")
+def cuembed_forward(params, idx, offsets, weights, output_dtype=None):
+  return cuembed_embedding_forward(params, idx, offsets, weights, mode="sum",
+                                   output_dtype=output_dtype)
 
 def cuembed_backward(ctx, out_grad):
   idx = ctx.saved_tensors[0]
@@ -34,6 +35,8 @@ def cuembed_backward(ctx, out_grad):
   weights = ctx.saved_tensors[2]
   num_categories = ctx.num_categories
   nnz = idx.size(0)
+  # The unfused backward ops take int64 only.
+  idx, offsets = idx.long(), offsets.long()
 
   # Assuming equivalent of nn.EmbeddingBag's `include_last_offset=True`
   sample_ids = cuembed_extract_row_ids_from_csr(offsets, nnz)
@@ -101,18 +104,24 @@ class FusedEmbeddingBag(torch.nn.Module):
   bf16; Adam states (buffers exp_avg, exp_avg_sq) are fp32 or bf16, so do not
   call .half() on the module. embedding_dim must be a multiple of 8 in
   [8, 2048]. weight starts N(0, 1), as in nn.EmbeddingBag. Forward returns
-  fp32. state_dict() holds weight, the Adam states and the step count, so
+  output_dtype: float32 (default, as in FBGEMM TBE) or the weight dtype; sums
+  accumulate in fp32 and the kernel writes output_dtype directly. Backward
+  takes the output grad in either dtype. state_dict() holds weight, the Adam states and the step count, so
   training resumes exactly. CUDA only.
   """
 
   def __init__(self, num_embeddings, embedding_dim, optimizer="sparse_adam",
                lr=1e-3, betas=(0.9, 0.999), eps=1e-8, dtype=torch.float16,
-               state_dtype=torch.float32, device="cuda"):
+               state_dtype=torch.float32, device="cuda",
+               output_dtype=torch.float32):
     super().__init__()
     if torch.device(device).type != "cuda":
       raise ValueError("cuEmbed ops are CUDA-only")
     if embedding_dim % 8 or not 8 <= embedding_dim <= 2048:
       raise ValueError("embedding_dim must be a multiple of 8 in [8, 2048]")
+    if output_dtype not in (torch.float32, dtype):
+      raise ValueError("output_dtype must be float32 or the weight dtype")
+    self.output_dtype = output_dtype
     self.optimizer, self.lr, self.betas, self.eps = optimizer, lr, betas, eps
     shape = (num_embeddings, embedding_dim)
     self.register_buffer("weight", torch.empty(shape, dtype=dtype, device=device))
@@ -145,9 +154,11 @@ class FusedEmbeddingBag(torch.nn.Module):
 
   def lookup(self, idx, offsets):
     if self.table_row_offsets is None:
-      return cuembed_forward(self.weight, idx, offsets, None).float()
+      return cuembed_forward(self.weight, idx, offsets, None,
+                             self.output_dtype)
     return cuembed_embedding_forward_multi_table(
-        self.weight, idx, offsets, self.table_row_offsets).float()
+        self.weight, idx, offsets, self.table_row_offsets,
+        output_dtype=self.output_dtype)
 
   def forward(self, idx, offsets):
     if not torch.is_grad_enabled():
@@ -160,8 +171,10 @@ class FusedEmbeddingBag(torch.nn.Module):
     b = self.border
     if b is None or b.numel() < need or b.device != self.weight.device:
       self.border = torch.zeros(need, device=self.weight.device)
+    if out_grad.dtype not in (torch.float32, self.weight.dtype):
+      out_grad = out_grad.float()  # the op reads fp32 or weight-dtype grads
     cuembed_fused_backward_optimizer(
-        self.weight, self.states, out_grad.to(self.weight.dtype), idx, offsets,
+        self.weight, self.states, out_grad, idx, offsets,
         self.border, self.optimizer, self.lr, self.betas[0], self.betas[1],
         self.eps, self.step + 1, self.table_row_offsets)
     self.step += 1  # only once the op accepted the call
@@ -199,10 +212,11 @@ def _(rows, cols, weights=None):
   return transpose_rows, transpose_cols, transpose_weights
 
 @torch.library.register_fake("cuembed_pyt::cuembed_embedding_forward")
-def _(params, idx, offsets, weights=None, mode="sum"):
+def _(params, idx, offsets, weights=None, mode="sum", output_dtype=None):
   batch_size = offsets.shape[0] - 1
   embedding_dim = params.shape[1]
-  return torch.empty((batch_size, embedding_dim), device=params.device, dtype=params.dtype)
+  return torch.empty((batch_size, embedding_dim), device=params.device,
+                     dtype=output_dtype or params.dtype)
 
 @torch.library.register_fake("cuembed_pyt::cuembed_embedding_backward")
 def _(y_grad, num_categories, transpose_indices, transpose_sample_ids, transpose_weights=None):
@@ -215,7 +229,8 @@ def _(weight, states, grad, indices, offsets, border, optimizer, lr, beta1,
   return None
 
 @torch.library.register_fake("cuembed_pyt::cuembed_embedding_forward_multi_table")
-def _(params, indices, offsets, table_row_offsets):
+def _(params, indices, offsets, table_row_offsets, output_dtype=None):
   num_tables = table_row_offsets.shape[0] - 1
   batch_size = (offsets.shape[0] - 1) // num_tables
-  return params.new_empty((batch_size, num_tables * params.shape[1]))
+  return params.new_empty((batch_size, num_tables * params.shape[1]),
+                          dtype=output_dtype or params.dtype)
