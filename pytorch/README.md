@@ -17,8 +17,12 @@ cmake --build build -j
 - `FusedEmbeddingBag(num_embeddings, embedding_dim, optimizer, lr, ...)`: fp16/bf16 table trained by a fused
   backward + optimizer (`"sgd"`, `"sparse_adam"` = `torch.optim.SparseAdam` math, `"adam"` = eps inside sqrt).
   Backward updates weight and optimizer state in place; no `.grad`, no `optimizer.step()`.
+  `output_dtype`: `torch.float32` (default, as in FBGEMM TBE) or the weight dtype; the forward kernel writes it
+  directly (fp32 accumulate), and backward reads the output grad in either dtype.
 - `FusedEmbeddingBagCollection(table_rows, embedding_dim, ...)`: several tables in one launch, table-local ids,
   output `[batch, num_tables * embedding_dim]`.
+- Ids and offsets are int64 or int32 (both the same). int32 is faster, chiefly the fused backward's sort (32-bit
+  keys); it needs the total weight rows and the number of lookups to fit in int32.
 
 ## Limitations
 - Id and offset values are not checked by default; out-of-range ids or malformed offsets read or write out of

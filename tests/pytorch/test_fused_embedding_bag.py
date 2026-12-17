@@ -9,7 +9,8 @@ import sys
 import torch
 import torch.nn.functional as F
 os.environ["CUEMBED_CHECK_INPUTS"] = "1"  # test the id/offset checks
-from cuembed_pyt import FusedEmbeddingBag, FusedEmbeddingBagCollection
+from cuembed_pyt import (FusedEmbeddingBag, FusedEmbeddingBagCollection,
+                         cuembed_forward, embedding_bag)
 
 torch.manual_seed(0)
 ULP = {torch.float16: 2.0**-10, torch.bfloat16: 2.0**-7}
@@ -47,9 +48,11 @@ class LazyAdam:
     self.w.grad = None
 
 
-def check(optimizer, dtype, num_rows=10000, dim=64, batch=2048, steps=3):
+def check(optimizer, dtype, out_dtype, num_rows=10000, dim=64, batch=2048,
+          steps=3):
   lr = 0.05 if optimizer == "sgd" else 1e-2
-  fused = FusedEmbeddingBag(num_rows, dim, optimizer, lr=lr, dtype=dtype)
+  fused = FusedEmbeddingBag(num_rows, dim, optimizer, lr=lr, dtype=dtype,
+                            output_dtype=out_dtype)
   fused.weight.copy_(torch.randn(num_rows, dim, device="cuda"))
   ref_w = fused.weight.float().requires_grad_()
   padding = 0 if optimizer == "sparse_adam" else None
@@ -64,13 +67,16 @@ def check(optimizer, dtype, num_rows=10000, dim=64, batch=2048, steps=3):
     ref_out = F.embedding_bag(idx, ref_w, offsets, mode="sum",
                               include_last_offset=True, sparse=True,
                               padding_idx=padding)
-    # Forward output is fp16/bf16 (fp32 accumulate): allow one output ulp.
+    # fp32 accumulate; fp16/bf16 output is rounded once: allow one weight ulp.
     with torch.no_grad():
       fwd_ref = F.embedding_bag(idx, ref_w, offsets, mode="sum",
                                 include_last_offset=True)
-    fwd_ok = bool(((out - fwd_ref).abs()
-                   <= fwd_ref.abs() * ULP[dtype] + 1e-6).all())
-    grad = torch.randn_like(out).to(dtype)
+    fwd_ok = out.dtype == out_dtype and bool(
+        ((out.float() - fwd_ref).abs() <= fwd_ref.abs() * ULP[dtype] + 1e-6).all())
+    # In out_dtype, so both grad dtypes reach the op, but with values of the
+    # weight dtype: their fp32 row sums then barely depend on summation order,
+    # which the states tolerance below assumes.
+    grad = torch.randn_like(out).to(dtype).to(out_dtype)
     out.backward(grad)
     ref_out.backward(grad.float())
     opt.step()
@@ -109,7 +115,8 @@ def check(optimizer, dtype, num_rows=10000, dim=64, batch=2048, steps=3):
         states_ok &= close
     step_ok = fwd_ok and w_ok and untouched_ok and states_ok
     ok &= step_ok
-    print(f"{optimizer:11s} {str(dtype):14s} step {step}: fwd {fwd_ok} "
+    print(f"{optimizer:11s} {str(dtype):14s} out {str(out_dtype):14s} "
+          f"step {step}: fwd {fwd_ok} "
           f"weights<=1ulp {w_ok} (exact {exact:.4f}, max diff "
           f"{diff.max().item():.2e}) untouched {untouched_ok} "
           f"states {states_ok}")
@@ -162,6 +169,12 @@ def check_errors():
                            ([-1], [0, 1])):
     ok &= asserts(step.format(bad_idx, bad_off))
   ok &= raises(ValueError, lambda: FusedEmbeddingBag(100, 6))
+  # Output is fp32 or the weight dtype.
+  ok &= raises(ValueError, lambda: FusedEmbeddingBag(
+      100, 8, output_dtype=torch.bfloat16))
+  ok &= raises(RuntimeError, lambda: cuembed_forward(
+      table.weight, idx, offsets, None, torch.bfloat16))
+  ok &= cuembed_forward(table.weight, idx, offsets, None).dtype == torch.float16
   table.weight = torch.zeros(100, 6, dtype=table.weight.dtype, device="cuda")
   ok &= raises(RuntimeError, lambda: table.apply_grad(grad[:, :6], idx, offsets))
   # A table-local id past its table must not reach the next table's rows.
@@ -192,13 +205,14 @@ def check_resume():
       [a.weight] + a.states, [b.weight] + b.states))
 
 
-def check_collection(optimizer, dtype, rows=(3000, 1, 5000, 2000), dim=32,
-                     batch=512, steps=3):
+def check_collection(optimizer, dtype, out_dtype, rows=(3000, 1, 5000, 2000),
+                     dim=32, batch=512, steps=3):
   """FusedEmbeddingBagCollection (table-local ids, one launch for all tables)
   vs FusedEmbeddingBag on the same concatenated weight with global ids."""
   multi = FusedEmbeddingBagCollection(list(rows), dim, optimizer, lr=1e-2,
-                                      dtype=dtype)
-  single = FusedEmbeddingBag(sum(rows), dim, optimizer, lr=1e-2, dtype=dtype)
+                                      dtype=dtype, output_dtype=out_dtype)
+  single = FusedEmbeddingBag(sum(rows), dim, optimizer, lr=1e-2, dtype=dtype,
+                             output_dtype=out_dtype)
   multi.weight.copy_(torch.randn(sum(rows), dim, device="cuda"))
   single.weight.copy_(multi.weight)
   num_tables, starts = len(rows), multi.table_row_offsets
@@ -220,7 +234,7 @@ def check_collection(optimizer, dtype, rows=(3000, 1, 5000, 2000), dim=32,
     to_multi = lambda x: x.view(num_tables, batch, dim).transpose(0, 1).reshape(
         batch, num_tables * dim)
     ok &= torch.equal(out, to_multi(ref))
-    grad = torch.randn(batch, num_tables * dim, device="cuda")
+    grad = torch.randn(batch, num_tables * dim, device="cuda").to(out_dtype)
     out.backward(grad)
     ref.backward(grad.view(batch, num_tables, dim).transpose(0, 1).reshape(
         num_tables * batch, dim))
@@ -230,15 +244,90 @@ def check_collection(optimizer, dtype, rows=(3000, 1, 5000, 2000), dim=32,
                        [single.weight] + single.states, before):
       tol = (y.float().abs() + b.float().abs()) * ULP[dtype] + 1e-7
       ok &= bool(((x.float() - y.float()).abs() <= tol).all())
-  print(f"collection {optimizer:11s} {str(dtype):14s}: {ok}")
+  print(f"collection {optimizer:11s} {str(dtype):14s} out {str(out_dtype):14s}:"
+        f" {ok}")
   return ok
 
 
-err_ok = check_errors() and check_resume() and all(
-    [check_collection(o, d) for o in ("sgd", "sparse_adam", "adam")
-     for d in (torch.float16, torch.bfloat16)])
+def check_fp32_grad_precision(optimizer, dtype, rows=300, dim=32):
+  """fp32 output grads must reach the update unrounded. Two one-id bags per
+  row get grads c + 2^-14 and -c (c in [0.5, 1)): their fp32 sum is 2^-14, but
+  0 once rounded to fp16 / bf16. Weight and states must match the fp32
+  reference, which a fused update on rounded grads would miss by far."""
+  lr = 1.0 if optimizer == "sgd" else 1e-2
+  ids = torch.arange(1, rows, device="cuda").repeat_interleave(2)
+  offsets = torch.arange(ids.numel() + 1, device="cuda")
+  c = (0.5 + 0.5 * torch.rand(rows - 1, dim, device="cuda")).to(dtype).float()
+  grad = torch.stack([c + 2.0**-14, -c], 1).reshape(-1, dim)
+  ok = torch.equal((c + 2.0**-14).to(dtype).float(), c)  # case is sensitive
+
+  def reference(g):
+    w = torch.zeros(rows, dim, device="cuda", requires_grad=True)
+    opt = {"sgd": lambda: torch.optim.SGD([w], lr=lr),
+           "sparse_adam": lambda: torch.optim.SparseAdam([w], lr=lr),
+           "adam": lambda: LazyAdam(w, lr)}[optimizer]()
+    F.embedding_bag(ids, w, offsets, mode="sum", include_last_offset=True,
+                    sparse=True).backward(g)
+    opt.step()
+    st = [] if optimizer == "sgd" else (opt.m, opt.v) if optimizer == "adam" \
+        else (opt.state[w]["exp_avg"], opt.state[w]["exp_avg_sq"])
+    return w.detach().to(dtype).float(), list(st)
+
+  fused = FusedEmbeddingBag(rows, dim, optimizer, lr=lr, dtype=dtype)
+  fused.weight.zero_()
+  fused(ids, offsets).backward(grad)
+  want_w, want_st = reference(grad)
+  rounded_w, _ = reference(grad.to(dtype).float())
+  near = lambda a, b: bool(
+      ((a - b).abs() <= b.abs() * ULP[dtype] + 1e-7).all())
+  ok &= near(fused.weight.float(), want_w) and not near(rounded_w, want_w)
+  for mine, theirs in zip(fused.states, want_st):
+    ok &= torch.allclose(mine, theirs, rtol=1e-4, atol=0)
+  print(f"fp32 grad precision {optimizer:11s} {str(dtype):14s}: {ok}")
+  return ok
+
+
+def check_index_dtype(rows=(3000, 1, 5000), dim=32, batch=512):
+  """int32 ids and offsets (32-bit sort keys) give the int64 results: the
+  forward exactly, the fused update within an ulp (atomic summation order).
+  Mixed dtypes raise; the unfused autograd path takes int32 too."""
+  num_tables = len(rows)
+  a = FusedEmbeddingBagCollection(list(rows), dim, "adam", lr=1e-2)
+  b = FusedEmbeddingBagCollection(list(rows), dim, "adam", lr=1e-2)
+  b.load_state_dict(a.state_dict())
+  ok = True
+  for _ in range(2):
+    parts = [random_batch(r, batch, 8) for r in rows]
+    idx = torch.cat([i for i, _ in parts])
+    offsets = F.pad(torch.cat([o.diff() for _, o in parts]).cumsum(0), (1, 0))
+    out64, out32 = a(idx, offsets), b(idx.int(), offsets.int())
+    ok &= torch.equal(out64, out32)
+    grad = torch.randn(batch, num_tables * dim, device="cuda")
+    out64.backward(grad)
+    out32.backward(grad)
+    for x, y in zip([a.weight] + a.states, [b.weight] + b.states):
+      tol = y.float().abs() * ULP[torch.float16] + 1e-6
+      ok &= bool(((x.float() - y.float()).abs() <= tol).all())
+  ok &= raises(RuntimeError, lambda: a(idx, offsets.int()))
+  w = torch.randn(100, 8, device="cuda", requires_grad=True)
+  i, o = random_batch(100, 16, 4)
+  y64 = embedding_bag(w, i, o)
+  g64, = torch.autograd.grad(y64.sum(), w)
+  y32 = embedding_bag(w, i.int(), o.int())
+  g32, = torch.autograd.grad(y32.sum(), w)
+  ok &= torch.equal(y64, y32) and torch.allclose(g64, g32)
+  print(f"index dtype int32 vs int64: {ok}")
+  return ok
+
+
+err_ok = check_errors() and check_resume() and check_index_dtype() and all(
+    [check_collection(o, d, od) for o in ("sgd", "sparse_adam", "adam")
+     for d in (torch.float16, torch.bfloat16) for od in (torch.float32, d)]
+    + [check_fp32_grad_precision(o, d) for o in ("sgd", "sparse_adam", "adam")
+       for d in (torch.float16, torch.bfloat16)])
 print("fused error / resume / collection check pass =", err_ok)
-ok = err_ok and all([check(o, d) for o in ("sgd", "sparse_adam", "adam")
-          for d in (torch.float16, torch.bfloat16)])
+ok = err_ok and all([check(o, d, od) for o in ("sgd", "sparse_adam", "adam")
+          for d in (torch.float16, torch.bfloat16)
+          for od in (torch.float32, d)])
 print("fused one-step test pass =", ok)
 sys.exit(0 if ok else 1)

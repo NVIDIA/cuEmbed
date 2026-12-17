@@ -41,11 +41,12 @@ template <int kSliceSize,
           typename PaddingPolicy,
           typename GradT,
           typename StateT,
-          typename IndexT>
+          typename IndexT,
+          typename GradOutputT = GradT>
 void LaunchFusedOptimizer(
     GradT* weights,
     StatePtrs<StateT, OptimizerPolicy::kStateCount> states,
-    const GradT* grad_output,
+    const GradOutputT* grad_output,
     const IndexT* t_rows,
     const IndexT* t_cols,
     const IndexT* remapped,
@@ -81,16 +82,17 @@ void LaunchFusedOptimizer(
                     Optimizer,
                     PaddingPolicy,
                     GradT,
-                    StateT><<<grid, block, 0, stream>>>(weights,
-                                                        states,
-                                                        grad_output,
-                                                        t_rows,
-                                                        t_cols,
-                                                        remapped,
-                                                        border_grad,
-                                                        nnz,
-                                                        embed_width,
-                                                        hyper);
+                    StateT,
+                    GradOutputT><<<grid, block, 0, stream>>>(weights,
+                                                             states,
+                                                             grad_output,
+                                                             t_rows,
+                                                             t_cols,
+                                                             remapped,
+                                                             border_grad,
+                                                             nnz,
+                                                             embed_width,
+                                                             hyper);
 
   const int64_t num_slices =
       (static_cast<int64_t>(nnz) + kSliceSize - 1) / kSliceSize;
@@ -138,9 +140,10 @@ void LaunchFusedOptimizer(
  *                          and the per-lane update.
  * \tparam MathPolicy       StrictMath or FastMath -- sqrt/div intrinsics.
  * \tparam PaddingPolicy    ApplyRow0 or SkipRow0 -- whether row 0 is touched.
- * \tparam GradT            Weight / grad dtype (__half or __nv_bfloat16).
+ * \tparam GradT            Weight dtype (__half or __nv_bfloat16).
  * \tparam StateT           Optimizer state dtype (float or __nv_bfloat16).
  * \tparam IndexT           Index dtype (int32_t or int64_t).
+ * \tparam GradOutputT      grad_output dtype: GradT (default) or float.
  *
  * embed_width must be a multiple of 8 in [8, 2048]; other values abort.
  *
@@ -153,11 +156,12 @@ template <typename OptimizerPolicy,
           typename PaddingPolicy,
           typename GradT,
           typename StateT,
-          typename IndexT>
+          typename IndexT,
+          typename GradOutputT = GradT>
 void EmbeddingBackwardFusedOptimizer(
     GradT* weights,
     StatePtrs<StateT, OptimizerPolicy::kStateCount> states,
-    const GradT* grad_output,
+    const GradOutputT* grad_output,
     const IndexT* t_rows,
     const IndexT* t_cols,
     const IndexT* remapped,
@@ -176,24 +180,25 @@ void EmbeddingBackwardFusedOptimizer(
     std::abort();
   }
   if (nnz <= 0) return;
-#define CUEMBED_FUSED_LAUNCH(SLICE)                 \
-  detail::LaunchFusedOptimizer<SLICE,               \
-                               OptimizerPolicy,     \
-                               MathPolicy,          \
-                               PaddingPolicy,       \
-                               GradT,               \
-                               StateT,              \
-                               IndexT>(weights,     \
-                                       states,      \
-                                       grad_output, \
-                                       t_rows,      \
-                                       t_cols,      \
-                                       remapped,    \
-                                       border_grad, \
-                                       nnz,         \
-                                       embed_width, \
-                                       hyper,       \
-                                       stream)
+#define CUEMBED_FUSED_LAUNCH(SLICE)                      \
+  detail::LaunchFusedOptimizer<SLICE,                    \
+                               OptimizerPolicy,          \
+                               MathPolicy,               \
+                               PaddingPolicy,            \
+                               GradT,                    \
+                               StateT,                   \
+                               IndexT,                   \
+                               GradOutputT>(weights,     \
+                                            states,      \
+                                            grad_output, \
+                                            t_rows,      \
+                                            t_cols,      \
+                                            remapped,    \
+                                            border_grad, \
+                                            nnz,         \
+                                            embed_width, \
+                                            hyper,       \
+                                            stream)
 #ifdef FUSED_ADAM_SLICE_SIZE
   CUEMBED_FUSED_LAUNCH(FUSED_ADAM_SLICE_SIZE);
 #else

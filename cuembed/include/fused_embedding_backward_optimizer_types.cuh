@@ -199,15 +199,26 @@ __device__ __forceinline__ Acc8 ZeroAcc8() {
   return a;
 }
 
-// Decode 8 contiguous fp16 or bf16 values into an Acc8.  Used by the
+// Add 8 contiguous fp32, fp16 or bf16 values into an Acc8.  Used by the
 // kernel's gradient accumulator -- same byte ops as today's
 // load_vec8_as_float4 + per-lane fp32 += sequence.
 template <typename GradT>
 __device__ __forceinline__ void Acc8AddVec8(
     Acc8& acc,  // NOLINT(runtime/references)
     const GradT* __restrict__ p) {
-  const uint4 raw = *reinterpret_cast<const uint4*>(p);
-  if constexpr (std::is_same_v<GradT, __half>) {
+  if constexpr (std::is_same_v<GradT, float>) {
+    const float4 lo = *reinterpret_cast<const float4*>(p);
+    const float4 hi = *reinterpret_cast<const float4*>(p + 4);
+    acc.v[0] += lo.x;
+    acc.v[1] += lo.y;
+    acc.v[2] += lo.z;
+    acc.v[3] += lo.w;
+    acc.v[4] += hi.x;
+    acc.v[5] += hi.y;
+    acc.v[6] += hi.z;
+    acc.v[7] += hi.w;
+  } else if constexpr (std::is_same_v<GradT, __half>) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(p);
     const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
     acc.v[0] += __half2float(h2[0].x);
     acc.v[1] += __half2float(h2[0].y);
@@ -218,6 +229,7 @@ __device__ __forceinline__ void Acc8AddVec8(
     acc.v[6] += __half2float(h2[3].x);
     acc.v[7] += __half2float(h2[3].y);
   } else {
+    const uint4 raw = *reinterpret_cast<const uint4*>(p);
     const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
     acc.v[0] += __bfloat162float(b2[0].x);
     acc.v[1] += __bfloat162float(b2[0].y);
